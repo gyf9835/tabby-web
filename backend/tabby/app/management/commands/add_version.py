@@ -1,8 +1,10 @@
 import fsspec
 import logging
 import requests
+import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from django.core.management.base import BaseCommand
 from django.conf import settings
@@ -47,18 +49,26 @@ class Command(BaseCommand):
                 logging.info(f"Downloading {plugin}@{version} from {url}")
                 response = requests.get(url)
 
-                with tempfile.NamedTemporaryFile("wb") as f:
-                    f.write(response.content)
-                    f.flush()
-                    plugin_final_target = Path(tempdir) / plugin
+                plugin_final_target = Path(tempdir) / plugin
 
+                # Write to a closed file before opening it again: on Windows an
+                # open NamedTemporaryFile cannot be reopened by anyone else, and
+                # tarfile needs a real path.
+                fd, tarball_path = tempfile.mkstemp(suffix=".tgz")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(response.content)
+
+                    # Extract with tarfile rather than shelling out to tar: the
+                    # tar on PATH may be MSYS's, which rejects Windows paths.
                     with tempfile.TemporaryDirectory() as extraction_tmp:
-                        subprocess.check_call(
-                            ["tar", "-xzf", f.name, "-C", str(extraction_tmp)]
-                        )
+                        with tarfile.open(tarball_path, "r:gz") as archive:
+                            archive.extractall(extraction_tmp)
                         shutil.move(
                             Path(extraction_tmp) / "package", plugin_final_target
                         )
+                finally:
+                    os.unlink(tarball_path)
 
             if fs.exists(target):
                 fs.rm(target, recursive=True)
