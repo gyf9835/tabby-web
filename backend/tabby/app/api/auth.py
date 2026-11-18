@@ -13,7 +13,7 @@ from .user import UserSerializer
 
 # `settings.AUTHENTICATION_BACKENDS` has several entries, so Django's login()
 # requires the backend to be named explicitly.
-LOCAL_BACKEND = 'django.contrib.auth.backends.ModelBackend'
+LOCAL_BACKEND = 'tabby.app.auth_backends.LockoutModelBackend'
 
 
 # Provider configuration: maps backend names to their display info
@@ -114,7 +114,11 @@ def locked_response(seconds: int) -> Response:
 
 
 class LocalLoginView(LocalAuthEnabledMixin, APIView):
-    """Username/password login with a consecutive-failure lockout."""
+    """Username/password login.
+
+    The failed-attempt lockout lives in LocalAuthBackend so that every caller of
+    authenticate() is protected, including Django's /admin/login/.
+    """
 
     def post(self, request, format=None):
         if not getattr(settings, 'LOCAL_AUTH_ENABLED', False):
@@ -129,10 +133,6 @@ class LocalLoginView(LocalAuthEnabledMixin, APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        remaining = lockout.get_lockout_remaining(username)
-        if remaining:
-            return locked_response(remaining)
-
         user = authenticate(request, username=username, password=password)
 
         # Allow logging in with the e-mail address as well.
@@ -144,13 +144,9 @@ class LocalLoginView(LocalAuthEnabledMixin, APIView):
                 )
 
         if user is None:
-            is_locked, lockout_seconds = lockout.register_failure(username)
-            if is_locked:
-                return locked_response(lockout_seconds)
-            return Response(
-                {'error': 'Invalid username or password.'},
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
+            remaining = lockout.get_lockout_remaining(username)
+            if remaining:
+                return locked_response(remaining)
             return Response(
                 {'error': 'Invalid username or password.'},
                 status=status.HTTP_401_UNAUTHORIZED,
@@ -162,7 +158,6 @@ class LocalLoginView(LocalAuthEnabledMixin, APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        lockout.reset(username)
         login(request, user, backend=LOCAL_BACKEND)
         return Response(UserSerializer(user).data)
 

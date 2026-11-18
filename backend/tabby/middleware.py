@@ -24,7 +24,7 @@ class TokenMiddleware(BaseMiddleware):
 
         if user:
             request.session.save = lambda *args, **kwargs: None
-            setattr(user, "backend", "django.contrib.auth.backends.ModelBackend")
+            setattr(user, "backend", "tabby.app.auth_backends.LockoutModelBackend")
             login(request, user)
             setattr(request, "_dont_enforce_csrf_checks", True)
 

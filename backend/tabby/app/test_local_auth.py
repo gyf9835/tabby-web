@@ -276,3 +276,86 @@ def test_lockout_message_reports_remaining_minutes(client, user):
 
     assert response.status_code == 429
     assert "60 minutes" in response.json()["error"]
+
+
+# -------------------------------------------------- admin shares the lockout
+
+
+ADMIN_LOGIN_URL = "/admin/login/"
+
+
+@pytest.fixture
+def staff_user(db):
+    return User.objects.create_superuser(
+        username="boss", email="boss@example.com", password="s3cret-pass"
+    )
+
+
+def admin_login(client, password):
+    return client.post(
+        ADMIN_LOGIN_URL,
+        {"username": "boss", "password": password, "next": "/admin/"},
+    )
+
+
+def test_admin_login_page_is_reachable(client, staff_user):
+    assert client.get(ADMIN_LOGIN_URL).status_code == 200
+
+
+@override_settings(**LOCAL_ON)
+def test_admin_login_success(client, staff_user):
+    admin_login(client, "s3cret-pass")
+    assert client.get("/admin/").status_code == 200
+
+
+@override_settings(**LOCAL_ON)
+def test_admin_login_is_locked_out_too(client, staff_user):
+    """The real point of moving the lockout into the backend.
+
+    /admin/login/ accepts form posts and has no rate limit of its own, so it is
+    an easy way to brute-force an admin password unless authenticate() applies
+    the same lockout as the API.
+    """
+    for _ in range(2):
+        response = admin_login(client, "wrong")
+        assert response.status_code == 200  # re-rendered form, not an error
+
+    admin_login(client, "wrong")  # third failure locks the account
+
+    # Even the correct password is now refused.
+    admin_login(client, "s3cret-pass")
+    assert not client.session.get("_auth_user_id")
+
+    # And the API endpoint reports the lockout state.
+    response = login(client, username="boss", password="s3cret-pass")
+    assert response.status_code == 429
+
+
+@override_settings(**LOCAL_ON)
+def test_admin_lockout_blocks_api_login_correct_password(client, staff_user):
+    for _ in range(3):
+        admin_login(client, "wrong")
+
+    response = login(client, username="boss", password="s3cret-pass")
+    assert response.status_code == 429
+    assert response.json()["locked"] is True
+
+
+@override_settings(**LOCAL_ON)
+def test_admin_successful_login_resets_api_failures(client, staff_user):
+    login(client, username="boss", password="wrong")
+    login(client, username="boss", password="wrong")
+
+    admin_login(client, "s3cret-pass")
+
+    assert not lockout.LocalLoginAttempt.objects.filter(username="boss").exists()
+
+
+@override_settings(**LOCAL_ON)
+def test_admin_login_explains_an_active_lockout(client, staff_user):
+    for _ in range(3):
+        login(client, username="boss", password="wrong")
+
+    response = admin_login(client, "s3cret-pass")
+    assert response.status_code == 200
+    assert b"locked" in response.content.lower()

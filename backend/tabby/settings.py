@@ -144,7 +144,9 @@ AUTHENTICATION_BACKENDS = (
     "social_core.backends.google.GoogleOAuth2",
     "social_core.backends.auth0.Auth0OAuth2",
     "social_core.backends.open_id_connect.OpenIdConnectAuth",
-    "django.contrib.auth.backends.ModelBackend",
+    # Replaces ModelBackend: same password check plus the local-login lockout,
+    # so /admin/login/ is covered as well as the API.
+    "tabby.app.auth_backends.LockoutModelBackend",
 )
 
 SOCIAL_AUTH_GITHUB_SCOPE = ["read:user", "user:email"]
