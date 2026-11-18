@@ -144,6 +144,39 @@ Set the callback URL to: `https://your-domain/api/1/auth/social/complete/oidc/`
 
 **Note on MFA:** Multi-factor authentication is handled by your identity provider. Enable MFA in Authentik, Authelia, or your chosen provider to require 2FA for Tabby Web logins.
 
+### Local (username/password) authentication
+
+Self-hosted instances can log in without any OAuth provider. Local auth is
+**disabled by default**; enable it with:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LOCAL_AUTH_ENABLED` | `false` | Show the username/password form on `/login` and accept `/api/1/auth/local/login` |
+| `LOCAL_AUTH_REGISTRATION_ENABLED` | `false` | Allow self-registration at `/api/1/auth/local/register` |
+| `LOCAL_AUTH_LOCKOUT_THRESHOLD` | `3` | Consecutive failed attempts before an account is locked |
+| `LOCAL_AUTH_LOCKOUT_MINUTES` | `60` | How long the lockout lasts |
+
+Once enabled, create the first account either by turning on registration
+temporarily, or from the admin panel:
+
+```shell
+docker-compose exec tabby /manage.sh createsuperuser
+```
+
+Accounts can be created and managed at `/admin/`; the same credentials work on
+`/login`. Users may also sign in with their e-mail address instead of username.
+
+After `LOCAL_AUTH_LOCKOUT_THRESHOLD` consecutive failures the account is locked
+for `LOCAL_AUTH_LOCKOUT_MINUTES`, regardless of whether the submitted password is
+correct. The counter is per submitted username (case-insensitive) and resets on
+a successful login, so unknown usernames are throttled identically and cannot be
+used to enumerate accounts. Locked accounts return HTTP 429 and the login form
+shows the remaining time. Lock state is stored in the database, so it survives
+restarts and is shared between workers.
+
+**Note on MFA:** Local accounts have no second factor. If you need MFA, use an
+OIDC provider instead (or in addition).
+
 ### Azure AD Single-Tenant
 
 For organizations that want to restrict login to a specific Azure AD/Entra ID tenant (instead of allowing any Microsoft account), use the Azure AD single-tenant provider:

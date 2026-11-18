@@ -11,6 +11,83 @@
 .login-view {
     margin: auto;
     flex: none;
+    width: 240px;
+}
+
+.local-auth {
+    margin-bottom: 15px;
+}
+
+.title {
+    font-size: 1.25rem;
+    text-align: center;
+    margin-bottom: 15px;
+}
+
+.field {
+    margin-bottom: 10px;
+
+    label {
+        display: block;
+        margin-bottom: 4px;
+        font-size: 0.85rem;
+        color: #6c757d;
+    }
+
+    input {
+        width: 100%;
+    }
+}
+
+.field-error {
+    margin-top: 4px;
+    font-size: 0.8rem;
+    color: #dc3545;
+}
+
+.error-message {
+    margin: 10px 0;
+    font-size: 0.85rem;
+    color: #dc3545;
+    text-align: center;
+}
+
+.submit {
+    width: 100%;
+    display: block;
+    margin-top: 10px;
+}
+
+.switch-mode {
+    margin-top: 10px;
+    text-align: center;
+    font-size: 0.85rem;
+    color: #6c757d;
+
+    .link {
+        margin-left: 6px;
+        cursor: pointer;
+        text-decoration: none;
+    }
+}
+
+.separator {
+    display: flex;
+    align-items: center;
+    color: #6c757d;
+    font-size: 0.85rem;
+    margin: 15px 0;
+
+    &::before,
+    &::after {
+        content: '';
+        flex: 1;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.3);
+    }
+
+    span {
+        padding: 0 10px;
+    }
 }
 
 .buttons > * {

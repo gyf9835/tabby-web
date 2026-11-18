@@ -13,6 +13,7 @@ INSTALLED_APPS = [
     "django.contrib.contenttypes",
     "django.contrib.auth",
     "django.contrib.sessions",
+    "social_django",
     "tabby.app",
     "tabby.app.mcp_server",
 ]
@@ -37,3 +38,19 @@ MCP_GATEWAY_URL = os.getenv("MCP_GATEWAY_URL", "")
 MCP_GATEWAY_TOKEN = os.getenv("MCP_GATEWAY_TOKEN", "")
 MCP_CONNECT_MODE = os.getenv("MCP_CONNECT_MODE", "gateway")
 MCP_CACHE_TTL = 0  # disable module cache in tests
+
+# Sponsorship checks are not part of these tests; UserSerializer reads this.
+GITHUB_ELIGIBLE_SPONSORSHIPS = []
+GITHUB_SPONSORS_MIN_PAYMENT = None
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
+]
+# Mirrors the production list: several backends means login() must be told
+# which one to use, which is easy to get wrong and worth catching in tests.
+AUTHENTICATION_BACKENDS = (
+    "social_core.backends.github.GithubOAuth2",
+    "social_core.backends.google.GoogleOAuth2",
+    "django.contrib.auth.backends.ModelBackend",
+)

@@ -1,4 +1,57 @@
 .login-view(*ngIf='ready')
+    form.local-auth(*ngIf='localAuthEnabled', (ngSubmit)='submitLocalAuth()', novalidate)
+        h2.title {{ registerMode ? 'Create an account' : 'Sign in' }}
+
+        .field
+            label(for='username') Username
+            input.form-control#username(
+                type='text',
+                name='username',
+                autocomplete='username',
+                [(ngModel)]='username',
+                [disabled]='busy || locked'
+            )
+            .field-error(*ngIf='fieldErrors.username') {{ fieldErrors.username }}
+
+        .field(*ngIf='registerMode')
+            label(for='email') E-mail
+            input.form-control#email(
+                type='email',
+                name='email',
+                autocomplete='email',
+                [(ngModel)]='email',
+                [disabled]='busy || locked'
+            )
+            .field-error(*ngIf='fieldErrors.email') {{ fieldErrors.email }}
+
+        .field
+            label(for='password') Password
+            input.form-control#password(
+                type='password',
+                name='password',
+                autocomplete='current-password',
+                [(ngModel)]='password',
+                [disabled]='busy || locked'
+            )
+            .field-error(*ngIf='fieldErrors.password') {{ fieldErrors.password }}
+
+        .error-message(*ngIf='error')
+            | {{ error }}
+
+        button.btn.btn-primary.submit(type='submit', [disabled]='busy || locked')
+            span {{ busy ? 'Please wait…' : (registerMode ? 'Register' : 'Sign in') }}
+
+        .switch-mode
+            span(*ngIf='!registerMode && registrationEnabled')
+                | No account?
+                a.link((click)='toggleMode()') Register
+            span(*ngIf='registerMode')
+                | Already have an account?
+                a.link((click)='toggleMode()') Sign in
+
+    .separator(*ngIf='localAuthEnabled && providers.length')
+        span or
+
     .buttons(*ngIf='providers.length')
         a.btn(
             *ngFor='let provider of providers',
@@ -7,6 +60,6 @@
         )
             fa-icon([icon]='provider.faIcon', [fixedWidth]='true')
             span Log in with {{provider.name}}
-    .no-providers(*ngIf='!providers.length')
+    .no-providers(*ngIf='!providers.length && !localAuthEnabled')
         p No authentication providers configured.
         p.text-muted Contact your administrator.

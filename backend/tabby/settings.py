@@ -282,3 +282,20 @@ MCP_GATEWAY_URL = os.getenv("MCP_GATEWAY_URL", "")
 MCP_GATEWAY_TOKEN = os.getenv("MCP_GATEWAY_TOKEN", "")
 MCP_CONNECT_MODE = os.getenv("MCP_CONNECT_MODE", "gateway")
 MCP_CACHE_TTL = int(os.getenv("MCP_CACHE_TTL", "120"))
+
+
+# --- local (username/password) authentication ---
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+# Off by default: enabling it exposes a password login to the internet, which is
+# opt-in territory for a self-hosted deployment.
+LOCAL_AUTH_ENABLED = _env_bool("LOCAL_AUTH_ENABLED", False)
+LOCAL_AUTH_REGISTRATION_ENABLED = _env_bool("LOCAL_AUTH_REGISTRATION_ENABLED", False)
+LOCAL_AUTH_LOCKOUT_THRESHOLD = int(os.getenv("LOCAL_AUTH_LOCKOUT_THRESHOLD", "3"))
+LOCAL_AUTH_LOCKOUT_MINUTES = int(os.getenv("LOCAL_AUTH_LOCKOUT_MINUTES", "60"))
+

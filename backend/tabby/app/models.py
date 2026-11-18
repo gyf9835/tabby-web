@@ -40,6 +40,23 @@ class User(AbstractUser):
         super().save(*args, **kwargs)
 
 
+class LocalLoginAttempt(models.Model):
+    """Tracks consecutive failed local password logins for lockout.
+
+    The key is the submitted username, lowercased, so that both a wrong password
+    and a non-existent account are treated the same way and an attacker cannot
+    enumerate accounts by observing lockout behaviour.
+    """
+
+    username = models.CharField(max_length=255, unique=True)
+    failure_count = models.IntegerField(default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
+    last_attempt_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.username} ({self.failure_count} failures)"
+
+
 class Gateway(models.Model):
     host = models.CharField(max_length=255)
     port = models.IntegerField(default=1234)
