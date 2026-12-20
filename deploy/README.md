@@ -30,10 +30,9 @@ GitHub Actions（`.github/workflows/publish-mcp-image.yml`）会：
 docker build -t ghcr.io/gyf9835/tabby-web:mcp --build-arg EXTRA_DEPS=gcsfs .
 ```
 
-镜像包默认是私有的。服务器上拉取之前二选一：
-
-- 在 GitHub 仓库页 → Packages → tabby-web → Package settings 改为 public；或
-- 用带 `read:packages` 权限的 PAT 登录：`docker login ghcr.io`
+镜像包目前是公开的（2026-12-20 确认），服务器上可以直接 `docker compose pull`。
+如果以后在 GitHub 仓库页 → Packages → tabby-web → Package settings 把它改成私有，就需要先用带
+`read:packages` 权限的 PAT 登录：`docker login ghcr.io`。
 
 ## 2. 升级现有的 tabby-web 实例
 
