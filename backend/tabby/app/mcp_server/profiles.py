@@ -30,7 +30,9 @@ credentials.
 
 import hashlib
 import logging
+import threading
 import time
+from collections import OrderedDict
 
 import yaml
 from django.conf import settings
@@ -58,11 +60,24 @@ BASE_OPTIONS = {
 }
 MAX_GROUP_DEPTH = 30
 
-_cache = {"key": None, "at": 0.0, "value": None}
+# Decrypted workspaces (credentials included), at most one per (user, config
+# content, vault password), the most recently used CACHE_MAX_ENTRIES of them.
+CACHE_MAX_ENTRIES = 32
+_cache = OrderedDict()  # cache key -> {"at": timestamp, "value": workspace}
+_cache_lock = threading.Lock()
 
 
 class WorkspaceError(Exception):
     pass
+
+
+class VaultPasswordError(WorkspaceError):
+    """The synced config is encrypted and the vault password does not open it."""
+
+
+def clear_cache():
+    with _cache_lock:
+        _cache.clear()
 
 
 def _as_dict(value):
@@ -278,8 +293,13 @@ def _build_servers(conf: dict, secrets: list) -> list:
     return servers
 
 
+# What list_servers shows of a server: an allowlist, so that whatever the
+# internal entry gains later is not returned by accident.
+PUBLIC_FIELDS = ("id", "name", "group", "group_path", "host", "port", "user", "jump_host")
+
+
 def public_server(entry: dict) -> dict:
-    out = {k: v for k, v in entry.items() if k not in ("auth", "group_path_parts")}
+    out = {k: entry[k] for k in PUBLIC_FIELDS}
     out["auth"] = auth_summary(entry["auth"])
     return out
 
@@ -287,29 +307,73 @@ def public_server(entry: dict) -> dict:
 # ------------------------------------------------------------------ workspace
 
 
-def load_workspace(user) -> dict:
-    """Returns {"servers": [...], "encrypted": bool, "config_name": str}.
+def _cache_key(user, content: str, password: str) -> str:
+    return hashlib.sha256(
+        b"|".join(
+            [
+                b"v3",
+                str(user.pk).encode("ascii"),
+                hashlib.sha256(content.encode("utf-8", "replace")).digest(),
+                hashlib.sha256(password.encode("utf-8")).digest(),
+            ]
+        )
+    ).hexdigest()
+
+
+def _cache_get(key: str):
+    with _cache_lock:
+        entry = _cache.get(key)
+        if entry is None:
+            return None
+        if time.time() - entry["at"] >= settings.MCP_CACHE_TTL:
+            del _cache[key]
+            return None
+        _cache.move_to_end(key)
+        return entry["value"]
+
+
+def _cache_put(key: str, ws: dict) -> None:
+    with _cache_lock:
+        _cache[key] = {"at": time.time(), "value": ws}
+        _cache.move_to_end(key)
+        while len(_cache) > CACHE_MAX_ENTRIES:
+            _cache.popitem(last=False)
+
+
+def load_workspace(user, password: str) -> dict:
+    """The user's current synced config, opened with their Tabby vault
+    `password`.
+
+    Returns {"servers": [...], "encrypted": bool, "config_name": str}.
     Server entries carry credentials: never return them to a client as-is,
-    use public_server(). Raises WorkspaceError."""
+    use public_server(). Raises WorkspaceError, VaultPasswordError among them."""
     cfg = _config_for_user(user)
     if not cfg:
         raise WorkspaceError("no synced config found for this user (sync Tabby first)")
 
     content = cfg.content or ""
-    pwd = settings.MCP_VAULT_PASSWORD or ""
     # keyed on the content itself, so a newly synced config is used immediately
-    cache_key = hashlib.sha256(("v2|" + content + "|" + pwd).encode("utf-8", "replace")).hexdigest()
-
-    now = time.time()
-    if _cache["key"] == cache_key and now - _cache["at"] < settings.MCP_CACHE_TTL:
-        ws = _cache["value"]
-    else:
-        ws = _parse_workspace(content, pwd)
-        _cache.update({"key": cache_key, "at": now, "value": ws})
+    key = _cache_key(user, content, password)
+    ws = _cache_get(key)
+    if ws is None:
+        ws = _parse_workspace(content, password)
+        _cache_put(key, ws)
 
     out = dict(ws)
     out["config_name"] = cfg.name
     return out
+
+
+def check_vault_password(user, password: str) -> None:
+    """Raises WorkspaceError unless `password` opens the user's current synced
+    config and that config is encrypted: Tabby only syncs SSH passwords and
+    private keys in that mode, so nothing else is worth sealing for a client."""
+    ws = load_workspace(user, password)
+    if not ws["encrypted"]:
+        raise WorkspaceError(
+            f"the synced config of user '{user.username}' is not encrypted: "
+            "turn on config encryption in Tabby and sync first"
+        )
 
 
 def _parse_workspace(content: str, pwd: str) -> dict:
@@ -324,15 +388,14 @@ def _parse_workspace(content: str, pwd: str) -> dict:
     if vault_crypto.is_encrypted_config(data):
         if not pwd:
             raise WorkspaceError(
-                "synced config is encrypted; set MCP_VAULT_PASSWORD on the tabby "
-                "service. Tabby only syncs SSH passwords and private keys inside "
-                "the encrypted vault, so there is no way around this password."
+                "synced config is encrypted: it can only be read with the user's "
+                "Tabby vault password"
             )
         try:
             inner = vault_crypto.decrypt_stored_vault(data["vault"], pwd)
         except Exception as e:  # noqa: BLE001
             logger.warning("vault decryption failed: %s", e)
-            raise WorkspaceError("vault decryption failed (wrong password?)")
+            raise VaultPasswordError("vault decryption failed: wrong Tabby vault password")
         conf = _as_dict(inner.get("config"))
         secrets = inner.get("secrets") or conf.get("secrets") or []
         encrypted = True

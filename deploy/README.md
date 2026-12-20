@@ -17,8 +17,9 @@ MCP 的每一次 SSH 连接都由 **tabby-web 容器发起**，经内网里的�
 GitHub Actions（`.github/workflows/publish-mcp-image.yml`）会：
 
 1. 构建镜像并以 `sha-<commit>` 标签推到 `ghcr.io/gyf9835/tabby-web`；
-2. 在 Linux 上对这个镜像做冒烟测试（镜像内的单元测试、真实 sshd + 真实网关下的
-   密码/密钥/带口令密钥登录、文件读写、分组权限）；
+2. 在 Linux 上对这个镜像做冒烟测试（镜像内的单元测试；真实 sshd + 真实网关下的
+   密码/密钥/带口令密钥登录、文件读写、分组权限、输出截断；用管理命令签发、重加密、
+   轮换、删除 token；重启容器后 token 仍然可用）；
 3. **测试通过后**才把 `mcp` 标签和分支标签指向它。
 
 所以 `ghcr.io/gyf9835/tabby-web:mcp` 永远是通过测试的版本。想指定内置的网页客户端版本，
@@ -67,8 +68,6 @@ openssl rand -hex 16    # → GATEWAY_TOKEN
 - `DJANGO_SECRET_KEY`：登录会话的签名密钥。不设置时 compose 会拒绝启动（旧实例没设它，且开着 `DEBUG`）。
 - `GATEWAY_TOKEN`：网关和 tabby-web 共用，**新生成，不要复用旧值**。Tabby 客户端里的
   "custom connection gateway token" 也要同步改成新值。
-- `MCP_VAULT_PASSWORD`：Tabby 的保险库（Vault）密码。Tabby 只在开启加密时才同步 SSH 密码和私钥，
-  所以没有它 MCP 工具就登录不了任何服务器。
 - 登录方式：没有配置任何 OAuth 提供方时，网页端只有开了本地账号登录才有入口。`.env` 里设
   `LOCAL_AUTH_ENABLED=true`；第一次再用 `LOCAL_AUTH_REGISTRATION_ENABLED=true` 注册账号，之后把注册关掉。
   想让数据库里已有的账号也能这样登录，先给它设个密码：
@@ -77,9 +76,16 @@ openssl rand -hex 16    # → GATEWAY_TOKEN
   docker compose exec tabby /manage.sh shell -c "from django.contrib.auth import get_user_model as g; u=g().objects.get(username='用户名'); u.set_password('新密码'); u.save()"
   ```
 
+保险库密码**不在** `.env` 里：每个 MCP token 自带一份它所属用户的保险库密码密文，创建 token 时输入
+（见第 4 节）。旧容器环境变量里的 `MCP_VAULT_PASSWORD` 用不上了。
+
 ### 2.3 先在数据卷副本上演练（强烈建议）
 
 新镜像第一次启动会跑数据库迁移；旧实例如果是由旧版本镜像建库的，建议先确认迁移能过。
+
+**从带旧版 MCP server 的镜像升级时注意**：这个版本起 token 的保存方式变了（只存哈希，每个 token
+自带保险库密码密文，不再有全局的 `MCP_VAULT_PASSWORD`）。迁移会清空旧的 MCP 客户端记录，
+旧 token 全部作废，升级后按第 4 节重新创建。
 
 ```sh
 docker volume create tabby-web_rehearsal
@@ -126,23 +132,66 @@ docker compose up -d
 docker compose exec tabby /manage.sh createsuperuser     # Django 超级用户
 ```
 
-在 Tabby 桌面端的设置 → Vault 里设置保险库密码并开启配置加密（`.env` 的 `MCP_VAULT_PASSWORD` 必须与它一致），
+在 Tabby 桌面端的设置 → Vault 里设置保险库密码并开启配置加密（创建 MCP token 时要输入这个密码），
 否则 SSH 密码和私钥不会同步过来。
 
 ## 4. 创建 MCP 客户端凭据
 
-每个 AI 客户端（或每个 agent）一个 token，用 Tabby 的**分组**限制它能看到哪些服务器：
+每个 AI 客户端（或每个 agent）一个 token。token 绑定一个 Tabby 用户，并用 Tabby 的**分组**限制它能看到
+哪些服务器：
 
 ```sh
 # 只能操作「本地」分组（含子分组）里的服务器
-docker compose exec tabby /manage.sh create_mcp_client agent-home --groups "本地"
+docker compose exec tabby /manage.sh create_mcp_client agent-home --groups "本地" --note "家里的 agent"
 # 不受限：能看到全部服务器
 docker compose exec tabby /manage.sh create_mcp_client agent-all
 ```
 
-命令会打印 token；同名再执行一次是更新（token 不变），加 `--disable` 可停用。
-`--groups` 可以写分组名或分组 id，逗号分隔；没有分组的服务器用 `ungrouped` 表示。
-调用方式：`Authorization: Bearer <token>`，POST JSON-RPC 到 `/mcp`。
+命令会提示输入**该用户的保险库密码**（不回显），并当场用它解密该用户当前同步的配置：解不开、或该用户
+没有已同步的加密配置，就拒绝创建。成功后打印 token——**只显示这一次**，服务器只保存它的哈希，之后
+任何地方都查不到；Django admin 里也只看得到名字、备注、用户、分组和启用状态。
+
+- 一个名字对应一个 token。同名再执行是更新分组、备注、启用状态（不问密码，token 不变），输出里会
+  提醒这一点；两个 agent 要各用各的 token，就取不同的名字。
+- `--groups` 写分组名或分组 id，逗号分隔；没有分组的服务器用 `ungrouped` 表示；没写的选项保持原值，
+  `--groups ""` 才是取消限制。
+- 实例里有多个用户时必须带 `--user <用户名>`；只有一个是可省略。已存在的客户端不能改归属，要改就删掉重建。
+- `--disable` 停用；不带 `--disable` 再执行一次就恢复启用。
+
+**在 Tabby 里改了保险库密码之后**，该用户的每个 token 都会解不开配置（工具返回里会提示），逐个重新
+加密即可，token 不变：
+
+```sh
+docker compose exec tabby /manage.sh create_mcp_client agent-home --reencrypt
+# 提示：先粘贴这个客户端现在的 token，再输入新的保险库密码
+```
+
+**怀疑 token 泄露**就换一个新的，旧的立即失效（提示输入保险库密码）：
+
+```sh
+docker compose exec tabby /manage.sh create_mcp_client agent-home --rotate
+```
+
+查看和删除：
+
+```sh
+docker compose exec tabby /manage.sh list_mcp_clients
+docker compose exec tabby /manage.sh delete_mcp_client agent-home     # 会要求确认；脚本里加 --yes
+```
+
+脚本里使用（没有终端时，秘密从标准输入读，每样一行：先是保险库密码，`--reencrypt` 时再接现在的
+token 一行）：
+
+```sh
+printf '%s\n' "$VAULT_PASSWORD" | docker compose exec -T tabby /manage.sh create_mcp_client agent-all
+printf '%s\n%s\n' "$NEW_VAULT_PASSWORD" "$CURRENT_TOKEN" | docker compose exec -T tabby /manage.sh create_mcp_client agent-home --reencrypt
+```
+
+调用方式：`Authorization: Bearer <token>`，POST JSON-RPC 到 `/mcp`。Tabby 的配置同步 token
+（`config_sync_token`）**不能**访问 `/mcp`。
+
+输出限制：`ssh_exec` 和 `sftp_read` 默认最多返回 30 KB，可传 `max_bytes` 调高，最高 256 KB；被截断时
+结果里带 `truncated` 和原始大小，模型可以缩小范围或调高上限再取。
 
 ## 5. 接入 mcpjungle
 
@@ -191,13 +240,19 @@ server {
 
 - 升级：`docker compose pull && docker compose up -d`（`mcp` 标签变了就是新版本）。
 - 日志：`docker compose logs -f tabby`。
-- 换 `MCP_VAULT_PASSWORD`：改 `.env` 后 `docker compose up -d`，同步过的配置会按新密码解密。
+- Tabby 里改了保险库密码：对该用户的每个 token 执行一次 `create_mcp_client <名字> --reencrypt`
+  （见第 4 节），不用重启。
 - Tabby 里改了配置（新建/删除服务器、改分组）：不用重启，下一次工具调用就是最新的。
 
 ## 8. 安全须知
 
 - MCP token 等价于「在这些服务器上执行命令」的权限，按 root 密码的标准保管；泄露了就用
-  `create_mcp_client <名字> --disable` 停用。
+  `create_mcp_client <名字> --rotate` 换新的（旧的立即失效），或 `--disable` 停用。
+- 服务器只保存 token 的哈希，token 本身只在创建时显示一次；丢了只能 `--rotate`。
+- 每个用户的保险库密码以密文存在数据库里，密钥由 token 和数据库里的 pepper 共同派生。所以
+  **数据库和某个 token 一起泄露**，等于该用户的保险库密码泄露；只泄露其中一样则解不出来。
+  这是明确接受的取舍。
+- 不要把 tabby-web 所在的主机放进任何 token 的分组：能登进那台机器，就等于拿到了它的全部凭据。
 - tabby-web 容器持有所有服务器的凭据，并且是 SSH 连接的端点；网关只做中继，但拿着
   `GATEWAY_TOKEN` 就能让它连任意 `host:port`，所以网关端口只给反向代理或内网用。
 - MCP 发起的 SSH 连接不校验目标服务器的主机密钥（`StrictHostKeyChecking=no`）。

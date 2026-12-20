@@ -279,7 +279,8 @@ else:
 
 
 # --- tabby MCP server (feature/mcp-server) ---
-MCP_VAULT_PASSWORD = os.getenv("MCP_VAULT_PASSWORD")
+# Vault passwords are not a setting: every MCP token carries its own, see
+# tabby/app/mcp_server/secrets_store.py.
 MCP_GATEWAY_URL = os.getenv("MCP_GATEWAY_URL", "")
 MCP_GATEWAY_TOKEN = os.getenv("MCP_GATEWAY_TOKEN", "")
 MCP_CONNECT_MODE = os.getenv("MCP_CONNECT_MODE", "gateway")

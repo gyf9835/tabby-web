@@ -25,7 +25,8 @@ services:
             APP_DIST_STORAGE: file:///app-dist
             NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
             # --- MCP server (this fork) ---
-            MCP_VAULT_PASSWORD: ${MCP_VAULT_PASSWORD:-}
+            # Vault passwords are not an environment variable: each MCP token
+            # carries its own, see deploy/README.md section 4.
             MCP_CONNECT_MODE: ${MCP_CONNECT_MODE:-gateway}
             MCP_GATEWAY_URL: ws://tabby-connection-gateway:9000
             MCP_GATEWAY_TOKEN: ${GATEWAY_TOKEN:?set GATEWAY_TOKEN in .env}

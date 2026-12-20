@@ -9,10 +9,13 @@ vault secrets, and groups as id-referenced entries with nesting.
 
 import base64
 import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -21,12 +24,16 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
-from django.test import Client, override_settings
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.test import Client, RequestFactory, override_settings
 
 from tabby.app.mcp_server import profiles as profiles_mod
+from tabby.app.mcp_server import secrets_store
 from tabby.app.mcp_server import sshops
 from tabby.app.mcp_server import vault as vault_mod
-from tabby.app.mcp_server.models import McpClient
+from tabby.app.mcp_server import views
+from tabby.app.mcp_server.models import McpClient, McpPepper
 
 # ---------------------------------------------------------------- fixtures
 
@@ -49,6 +56,9 @@ PASSWORD_1 = "p@ss-1"
 SHARED_PASSWORD = "shared-pw"
 KEY2_PASSPHRASE = "key-pass-2"
 VAULT_PASSWORD = "hunter2"
+
+ALL_HOSTS = ["auto-host", "key-host", "dup", "dup", "defaults-host", "pw-host", "loose-host", "legacy-host"]
+NO_SECRETS = (PASSWORD_1, SHARED_PASSWORD, KEY2_PASSPHRASE, "PRIVATE KEY", "svc-pw", VAULT_PASSWORD)
 
 
 def _ed25519_pem(passphrase=None) -> str:
@@ -177,9 +187,9 @@ def plaintext_yaml(conf: dict = None) -> str:
 
 @pytest.fixture(autouse=True)
 def _reset_profile_cache():
-    profiles_mod._cache.update({"key": None, "at": 0.0, "value": None})
+    profiles_mod.clear_cache()
     yield
-    profiles_mod._cache.update({"key": None, "at": 0.0, "value": None})
+    profiles_mod.clear_cache()
 
 
 @pytest.fixture
@@ -193,9 +203,8 @@ def _add_config(user, content: str):
     return Config.objects.create(user=user, name="test", content=content)
 
 
-def _ws(user):
-    with override_settings(MCP_VAULT_PASSWORD=VAULT_PASSWORD):
-        return profiles_mod.load_workspace(user)
+def _ws(user, password=VAULT_PASSWORD):
+    return profiles_mod.load_workspace(user, password)
 
 
 def _by_name(ws, name):
@@ -231,9 +240,7 @@ def test_encrypted_real_layout(user):
     _add_config(user, vault_yaml())
     ws = _ws(user)
     assert ws["encrypted"] is True
-    assert sorted(s["name"] for s in ws["servers"]) == sorted(
-        ["auto-host", "key-host", "dup", "dup", "defaults-host", "pw-host", "loose-host", "legacy-host"]
-    )
+    assert sorted(s["name"] for s in ws["servers"]) == sorted(ALL_HOSTS)
 
 
 @pytest.mark.django_db
@@ -347,14 +354,13 @@ def test_ignored_profiles(user):
     assert not names & {"SSH connection", "hidden-host", "empty-host", "local shell"}
 
 
-# ---------------------------------------------------------------- workspace (plaintext)
+# ---------------------------------------------------------------- workspace (plaintext, errors)
 
 
 @pytest.mark.django_db
 def test_plaintext_layout_uses_top_level_secrets(user):
     _add_config(user, plaintext_yaml())
-    with override_settings(MCP_VAULT_PASSWORD=None):
-        ws = profiles_mod.load_workspace(user)
+    ws = profiles_mod.load_workspace(user, "")
     assert ws["encrypted"] is False
     pw = next(s for s in ws["servers"] if s["id"] == ID_PW)
     assert pw["auth"]["password"] == PASSWORD_1
@@ -364,30 +370,28 @@ def test_plaintext_layout_uses_top_level_secrets(user):
 @pytest.mark.django_db
 def test_no_config(user):
     with pytest.raises(profiles_mod.WorkspaceError, match="no synced config"):
-        profiles_mod.load_workspace(user)
+        profiles_mod.load_workspace(user, VAULT_PASSWORD)
 
 
 @pytest.mark.django_db
-def test_encrypted_without_password(user):
+def test_encrypted_needs_the_vault_password(user):
     _add_config(user, vault_yaml())
-    with override_settings(MCP_VAULT_PASSWORD=None):
-        with pytest.raises(profiles_mod.WorkspaceError, match="MCP_VAULT_PASSWORD"):
-            profiles_mod.load_workspace(user)
+    with pytest.raises(profiles_mod.WorkspaceError, match="vault password"):
+        profiles_mod.load_workspace(user, "")
 
 
 @pytest.mark.django_db
 def test_encrypted_wrong_password(user):
     _add_config(user, vault_yaml())
-    with override_settings(MCP_VAULT_PASSWORD="nope"):
-        with pytest.raises(profiles_mod.WorkspaceError, match="decryption failed"):
-            profiles_mod.load_workspace(user)
+    with pytest.raises(profiles_mod.VaultPasswordError, match="wrong Tabby vault password"):
+        profiles_mod.load_workspace(user, "nope")
 
 
 @pytest.mark.django_db
 def test_invalid_yaml(user):
     _add_config(user, "profiles: [unclosed")
     with pytest.raises(profiles_mod.WorkspaceError, match="not valid YAML"):
-        profiles_mod.load_workspace(user)
+        profiles_mod.load_workspace(user, VAULT_PASSWORD)
 
 
 @pytest.mark.django_db
@@ -400,9 +404,93 @@ def test_resync_is_immediate(user):
     )
     cfg.content = vault_yaml(conf)
     cfg.save()
-    with override_settings(MCP_VAULT_PASSWORD=VAULT_PASSWORD, MCP_CACHE_TTL=3600):
-        ws = profiles_mod.load_workspace(user)
+    with override_settings(MCP_CACHE_TTL=3600):
+        ws = profiles_mod.load_workspace(user, VAULT_PASSWORD)
     assert "brand-new" in {s["name"] for s in ws["servers"]}
+
+
+@pytest.mark.django_db
+def test_check_vault_password(user):
+    _add_config(user, vault_yaml())
+    profiles_mod.check_vault_password(user, VAULT_PASSWORD)  # fine
+    with pytest.raises(profiles_mod.VaultPasswordError):
+        profiles_mod.check_vault_password(user, "nope")
+
+
+@pytest.mark.django_db
+def test_check_vault_password_refuses_an_unencrypted_config(user):
+    _add_config(user, plaintext_yaml())
+    with pytest.raises(profiles_mod.WorkspaceError, match="'admin' is not encrypted"):
+        profiles_mod.check_vault_password(user, "anything")
+
+
+# ---------------------------------------------------------------- workspace cache
+
+
+def _counting_parse(parses):
+    """A stand-in for _parse_workspace that records what it was asked to parse."""
+
+    def counting(content, password):
+        parses.append(password)
+        return parse(content, password)
+
+    parse = profiles_mod._parse_workspace
+    return counting
+
+
+@pytest.mark.django_db
+def test_cache_tells_users_contents_and_passwords_apart(user):
+    other = type(user).objects.create(username="other")
+    cfg = _add_config(user, vault_yaml())
+    _add_config(other, vault_yaml())  # the same content, another user
+    parses = []
+
+    with override_settings(MCP_CACHE_TTL=3600), mock.patch.object(profiles_mod, "_parse_workspace", _counting_parse(parses)):
+        for _ in range(2):
+            profiles_mod.load_workspace(user, VAULT_PASSWORD)
+        assert len(parses) == 1  # the second call is served from the cache
+        profiles_mod.load_workspace(other, VAULT_PASSWORD)
+        assert len(parses) == 2  # ...but not across users
+        with pytest.raises(profiles_mod.VaultPasswordError):
+            profiles_mod.load_workspace(user, "nope")
+        with pytest.raises(profiles_mod.VaultPasswordError):
+            profiles_mod.load_workspace(user, "nope")
+        assert len(parses) == 4  # a failure is not cached either
+        profiles_mod.load_workspace(user, VAULT_PASSWORD)
+        assert len(parses) == 4
+        cfg.content = vault_yaml(password="changed-vault-password")
+        cfg.save()
+        profiles_mod.load_workspace(user, "changed-vault-password")
+        assert len(parses) == 5  # a resync is picked up at once
+
+
+@pytest.mark.django_db
+def test_cache_honours_the_ttl_and_its_size(user):
+    cfg = _add_config(user, vault_yaml())
+    parses = []
+
+    with override_settings(MCP_CACHE_TTL=3600), mock.patch.object(profiles_mod, "_parse_workspace", _counting_parse(parses)):
+        profiles_mod.load_workspace(user, VAULT_PASSWORD)
+        profiles_mod.load_workspace(user, VAULT_PASSWORD)
+        assert len(parses) == 1
+        with override_settings(MCP_CACHE_TTL=0):
+            profiles_mod.load_workspace(user, VAULT_PASSWORD)
+        assert len(parses) == 2  # the TTL setting still applies
+        key = profiles_mod._cache_key(user, cfg.content, VAULT_PASSWORD)
+        profiles_mod._cache[key]["at"] -= 7200
+        profiles_mod.load_workspace(user, VAULT_PASSWORD)
+        assert len(parses) == 3  # so does expiry
+
+        for i in range(profiles_mod.CACHE_MAX_ENTRIES + 5):
+            profiles_mod._cache_put("key-%d" % i, {"servers": []})
+        assert len(profiles_mod._cache) == profiles_mod.CACHE_MAX_ENTRIES
+        assert "key-0" not in profiles_mod._cache and "key-36" in profiles_mod._cache  # the oldest go first
+        profiles_mod._cache_put("old", {"servers": []})
+        for i in range(profiles_mod.CACHE_MAX_ENTRIES - 1):
+            profiles_mod._cache_put("fill-%d" % i, {"servers": []})
+        profiles_mod._cache_get("old")  # a hit keeps an entry
+        profiles_mod._cache_put("new", {"servers": []})
+        assert "old" in profiles_mod._cache and "fill-0" not in profiles_mod._cache and "new" in profiles_mod._cache
 
 
 # ---------------------------------------------------------------- ACL
@@ -438,9 +526,7 @@ def test_filter_servers(user):
     _add_config(user, vault_yaml())
     ws = _ws(user)
     names = lambda groups: sorted(s["name"] for s in profiles_mod.filter_servers(ws, groups))  # noqa: E731
-    assert names(None) == sorted(
-        ["auto-host", "key-host", "dup", "dup", "defaults-host", "pw-host", "loose-host", "legacy-host"]
-    )
+    assert names(None) == sorted(ALL_HOSTS)
     assert names(["本地"]) == ["defaults-host", "dup", "pw-host"]
     assert names(["云服务器"]) == ["auto-host", "dup", "key-host"]  # includes the 香港 subgroup
     assert names(["香港"]) == ["dup", "key-host"]
@@ -494,7 +580,7 @@ def test_public_server_hides_credentials(user):
     _add_config(user, vault_yaml())
     for s in _ws(user)["servers"]:
         public = json.dumps(profiles_mod.public_server(s), ensure_ascii=False)
-        for secret in (PASSWORD_1, SHARED_PASSWORD, KEY2_PASSPHRASE, "PRIVATE KEY", "svc-pw"):
+        for secret in NO_SECRETS:
             assert secret not in public
     summary = profiles_mod.public_server(_by_name(_ws(user), "auto-host"))["auth"]
     assert summary == {
@@ -504,6 +590,14 @@ def test_public_server_hides_credentials(user):
         "key_count": 1,
         "unresolved_keys": 0,
     }
+
+
+@pytest.mark.django_db
+def test_public_server_is_an_allowlist(user):
+    _add_config(user, vault_yaml())
+    pw = profiles_mod.public_server(_by_name(_ws(user), "pw-host"))
+    assert set(pw) == {"id", "name", "group", "group_path", "host", "port", "user", "jump_host", "auth"}
+    assert (pw["id"], pw["name"], pw["host"], pw["port"]) == (ID_PW, "pw-host", "192.0.2.10", 22)
 
 
 # ---------------------------------------------------------------- ssh argv
@@ -685,19 +779,156 @@ def test_gateway_mode_adds_proxy_command_and_token():
     assert "2222" in args and args[-1] == "r@h.io"
 
 
+# ---------------------------------------------------------------- output limits
+
+
+def test_max_bytes_limit():
+    assert sshops.max_bytes_limit(None) == 30720
+    assert sshops.max_bytes_limit("4096") == 4096
+    assert sshops.max_bytes_limit(10**9) == 262144  # never more than the hard cap
+    for nonsense in ("abc", 0, -5, [], float("nan")):
+        assert sshops.max_bytes_limit(nonsense) == 30720
+
+
+def test_captured_keeps_the_head_and_counts_the_rest():
+    kept = sshops.Captured(5)
+    kept.drain(io.BytesIO(b"abcdefghij"))
+    assert kept.data == b"abcde" and kept.total == 10 and kept.truncated
+    assert kept.text() == "abcde"
+
+    whole = sshops.Captured(16)
+    whole.drain(io.BytesIO(b"abcdefghij"))
+    assert whole.data == b"abcdefghij" and whole.total == 10 and not whole.truncated
+
+    exact = sshops.Captured(4)
+    exact.drain(io.BytesIO(b"abcd"))
+    assert exact.data == b"abcd" and not exact.truncated
+
+    unlimited = sshops.Captured(None)
+    unlimited.drain(io.BytesIO(b"abcdefghij"))
+    assert unlimited.data == b"abcdefghij" and not unlimited.truncated
+
+
+def test_captured_reads_in_chunks():
+    """A stream longer than one chunk is drained until its end."""
+    kept = sshops.Captured(10)
+    with mock.patch.object(sshops, "CHUNK", 4):
+        kept.drain(io.BytesIO(b"x" * 15))
+    assert kept.data == b"x" * 10 and kept.total == 15
+
+
+def test_utf8_prefix_cut_inside_a_character():
+    """A cut inside a multi-byte character must not turn text into binary."""
+    data = "中文输出".encode("utf-8")  # 3 bytes per character
+    assert sshops._utf8(data[:4], cut=True) == "中"
+    assert sshops._utf8(data[:4], cut=False) is None  # a whole file ending like that is not text
+    assert sshops._utf8(data, cut=True) == "中文输出"
+    assert sshops._utf8(b"\x80\x81\x82", cut=True) is None  # binary is binary, wherever it is cut
+    assert sshops._utf8(b"abc\xff", cut=True) is None
+    assert sshops._utf8(b"", cut=True) == ""
+    # 4-byte characters: an emoji cut after 2 bytes leaves the text before it
+    emoji = "a\U0001f600".encode("utf-8")
+    assert sshops._utf8(emoji[:3], cut=True) == "a"
+
+
+def _ran(out=b"", err=b"", code=0, out_total=None, err_total=None):
+    """What a mocked _run returns: (exit code, stdout, stderr)."""
+    return code, sshops.Captured(None, out, out_total), sshops.Captured(None, err, err_total)
+
+
+def _printed(out=b"", err=b"", code=0):
+    """A _run stand-in that behaves as if the command had written `out` to
+    stdout and `err` to stderr: whatever limits it is given are honoured."""
+
+    def run(args, env, timeout, stdin_data=None, stdout_limit=sshops.DEFAULT_MAX_BYTES, stderr_limit=sshops.DEFAULT_MAX_BYTES):
+        streams = []
+        for limit, data in ((stdout_limit, out), (stderr_limit, err)):
+            stream = sshops.Captured(limit)
+            stream.drain(io.BytesIO(data))
+            streams.append(stream)
+        return code, streams[0], streams[1]
+
+    return run
+
+
+def _agent_server():
+    return _entry(profiles_mod.auth_spec({"auth": "agent", "user": "r", "host": "h", "port": 22}, []))
+
+
 def test_fallback_to_direct_only_on_relay_failure():
-    server = _entry(profiles_mod.auth_spec({"auth": "agent", "user": "r", "host": "h", "port": 22}, []))
+    server = _agent_server()
     with override_settings(MCP_CONNECT_MODE="auto", MCP_GATEWAY_URL="ws://gw:9000"):
-        with mock.patch.object(sshops, "_run", return_value=(255, b"", b"tabby-relay: gateway error: connection-failed")) as run:
-            run.side_effect = [(255, b"", b"tabby-relay: gateway error: connection-failed"), (0, b"ok\n", b"")]
+        relay_down = _ran(err=b"tabby-relay: gateway error: connection-failed", code=255)
+        with mock.patch.object(sshops, "_run", side_effect=[relay_down, _ran(b"ok\n")]) as run:
             result = sshops.ssh_exec(server, "id")
-    assert result == {**result, "via": "direct", "stdout": "ok\n", "exit_code": 0}
+    assert run.call_count == 2
+    assert result == {**result, "via": "direct", "stdout": "ok\n", "exit_code": 0, "truncated": False}
 
     with override_settings(MCP_CONNECT_MODE="auto", MCP_GATEWAY_URL="ws://gw:9000"):
         # a host that rejects us is not a relay problem: no second attempt
-        with mock.patch.object(sshops, "_run", return_value=(255, b"", b"Permission denied (publickey).")) as run:
+        with mock.patch.object(sshops, "_run", return_value=_ran(err=b"Permission denied (publickey).", code=255)) as run:
             result = sshops.ssh_exec(server, "id")
     assert result["via"] == "gateway" and run.call_count == 1
+
+
+def test_ssh_exec_output_is_cut_at_max_bytes():
+    server = _agent_server()
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", side_effect=_printed(b"x" * 100, b"y" * 60)) as run:
+        result = sshops.ssh_exec(server, "id", max_bytes=10)
+        default = sshops.ssh_exec(server, "id")
+    assert result["stdout"] == "x" * 10 and result["stderr"] == "y" * 10
+    assert result["truncated"] is True and result["stdout_bytes"] == 100 and result["stderr_bytes"] == 60
+    assert "max_bytes=10" in result["note"] and "262144" in result["note"]
+    assert default["stdout"] == "x" * 100 and default["truncated"] is False
+    assert "note" not in default and "stdout_bytes" not in default
+    assert run.call_args_list[0][0][4:] == (10, 10)
+    assert run.call_args_list[1][0][4:] == (30720, 30720)  # the default
+
+    # more than the hard cap counts as the cap
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", side_effect=_printed()) as run:
+        sshops.ssh_exec(server, "id", max_bytes=10**12)
+    assert run.call_args[0][4:] == (262144, 262144)
+
+
+def test_ssh_exec_cut_keeps_whole_characters():
+    server = _agent_server()
+    cut = _ran(out="汉字汉字".encode("utf-8")[:7], out_total=999)
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", return_value=cut):
+        result = sshops.ssh_exec(server, "id")
+    assert result["stdout"] == "汉字" and result["truncated"] is True
+
+
+def test_ssh_read_file_limits_and_reports():
+    server = _agent_server()
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", side_effect=_printed(b"hello world")) as run:
+        whole = sshops.ssh_read_file(server, "/etc/hostname")
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", side_effect=_printed(b"hello world" * 1000)) as run:
+        cut = sshops.ssh_read_file(server, "/etc/hostname", max_bytes=100)
+    binary_prefix = b"\xff\xfe" + bytes(range(256)) * 4
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", side_effect=_printed(binary_prefix)):
+        binary = sshops.ssh_read_file(server, "/bin/true", max_bytes=16)
+    assert whole == {
+        "path": "/etc/hostname",
+        "size": 11,
+        "encoding": "text",
+        "content": "hello world",
+        "truncated": False,
+        "via": "direct",
+        "duration_ms": whole["duration_ms"],
+    }
+    assert cut["truncated"] is True and cut["size"] == 11000 and cut["content"] == ("hello world" * 100)[:100]
+    assert "11000" in cut["note"] and "max_bytes=100" in cut["note"]
+    assert run.call_args[0][4:] == (100, 30720)  # the limit applies to the file, stderr keeps the default
+    assert binary["encoding"] == "base64" and base64.b64decode(binary["content"]) == binary_prefix[:16]
+    assert binary["truncated"] is True and binary["size"] == len(binary_prefix)
+
+
+def test_ssh_read_file_cut_inside_a_character_stays_text():
+    server = _agent_server()
+    cut = _ran(out="配置文件".encode("utf-8")[:7], out_total=100)
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", return_value=cut):
+        result = sshops.ssh_read_file(server, "/etc/conf")
+    assert result["encoding"] == "text" and result["content"] == "配置"
 
 
 def test_missing_binary_is_reported():
@@ -710,32 +941,330 @@ def test_missing_binary_is_reported():
 
 
 def test_timeout_kills_and_reports():
-    server = _entry(profiles_mod.auth_spec({"auth": "agent", "user": "a", "host": "h", "port": 22}, []))
+    server = _agent_server()
     proc = mock.Mock()
     proc.pid = 4242  # os.killpg (Linux) needs a real pid
-    proc.communicate.side_effect = [sshop_timeout(), (b"", b"")]
+    proc.stdout = mock.Mock(read=mock.Mock(return_value=b""))
+    proc.stderr = mock.Mock(read=mock.Mock(return_value=b""))
+    proc.wait.side_effect = [sshop_timeout(), 0]
     with override_settings(MCP_CONNECT_MODE="direct"):
         with mock.patch.object(sshops.subprocess, "Popen", return_value=proc):
             with pytest.raises(sshops.SshError, match="timed out after 1s"):
                 sshops.ssh_exec(server, "id", 1)
-    assert proc.communicate.call_count == 2
+    assert proc.wait.call_count == 2
 
 
 def sshop_timeout():
-    import subprocess
-
     return subprocess.TimeoutExpired(cmd="ssh", timeout=1)
 
 
-# ---------------------------------------------------------------- MCP client model
+# ---- _run against real processes (the Python interpreter is always there)
+
+
+def _python(code, **kwargs):
+    return sshops._run([sys.executable, "-c", code], dict(os.environ), 30, **kwargs)
+
+
+def test_run_drains_a_huge_output_without_keeping_it():
+    code, out, err = _python(
+        "import sys; sys.stdout.write('x' * 3000000); sys.stderr.write('e' * 2000000)",
+        stdout_limit=1000,
+        stderr_limit=500,
+    )
+    assert code == 0
+    assert out.data == b"x" * 1000 and out.total == 3000000 and out.truncated
+    assert err.data == b"e" * 500 and err.total == 2000000 and err.truncated
+
+
+def test_run_feeds_stdin_and_separates_the_streams():
+    payload = os.urandom(1024 * 1024)
+    code, out, err = _python(
+        "import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(d[::-1]); sys.stderr.write('warn' * 10)",
+        stdin_data=payload,
+        stdout_limit=None,
+    )
+    assert code == 0 and out.data == payload[::-1] and not out.truncated
+    assert err.data == b"warn" * 10
+
+
+def test_run_survives_a_command_that_ignores_its_input():
+    """A command that exits before reading stdin must not block the writer."""
+    code, out, err = _python("import sys; sys.stdout.buffer.write(b'bye\\n')", stdin_data=b"x" * (4 * 1024 * 1024))
+    assert code == 0 and out.data == b"bye\n"
+
+
+def test_run_reports_a_nonzero_exit():
+    code, out, err = _python("import sys; sys.exit(3)")
+    assert code == 3 and out.data == b"" and err.data == b""
+
+
+# ---------------------------------------------------------------- secrets store
 
 
 @pytest.mark.django_db
-def test_mcp_client_token_autogen():
-    c = McpClient.objects.create(name="zcode")
-    assert len(c.token) == 64  # token_hex(32)
-    c2 = McpClient.objects.create(name="claude", allowed_groups=["home"])
-    assert c2.allowed_groups == ["home"]
+def test_token_is_stored_as_a_hash_and_opens_its_own_record(user):
+    _add_config(user, vault_yaml())
+    token = secrets_store.issue(McpClient(name="zcode", user=user), VAULT_PASSWORD)
+    client = McpClient.objects.get(name="zcode")
+    assert re.fullmatch(r"[0-9a-f]{64}", token)
+    assert client.token_hash == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in repr(client.__dict__) and VAULT_PASSWORD not in repr(client.__dict__)
+    assert client.vault_nonce and client.vault_blob and len(bytes(client.vault_nonce)) == 12
+    assert secrets_store.unlock(client, token) == VAULT_PASSWORD
+    assert secrets_store.token_matches(client, token) and not secrets_store.token_matches(client, token[::-1])
+
+
+@pytest.mark.django_db
+def test_unlock_needs_the_token_and_the_pepper(user):
+    _add_config(user, vault_yaml())
+    token = secrets_store.issue(McpClient(name="zcode", user=user), VAULT_PASSWORD)
+    client = McpClient.objects.get(name="zcode")
+    with pytest.raises(secrets_store.SecretError, match="cannot be decrypted"):
+        secrets_store.unlock(client, "f" * 64)
+    McpPepper.objects.all().delete()
+    with pytest.raises(secrets_store.SecretError, match="pepper is missing"):
+        secrets_store.unlock(client, token)
+
+
+@pytest.mark.django_db
+def test_the_pepper_is_created_once_and_only_for_writing(user):
+    assert secrets_store.load_pepper() is None
+    assert McpPepper.objects.count() == 0
+    pepper = secrets_store.ensure_pepper()
+    assert len(pepper) == 32 and secrets_store.ensure_pepper() == pepper
+    assert secrets_store.load_pepper() == pepper and McpPepper.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_records_are_sealed_with_a_fresh_nonce(user):
+    _add_config(user, vault_yaml())
+    first = secrets_store.issue(McpClient(name="one", user=user), VAULT_PASSWORD)
+    second = secrets_store.issue(McpClient(name="two", user=user), VAULT_PASSWORD)
+    one, two = McpClient.objects.get(name="one"), McpClient.objects.get(name="two")
+    assert first != second and one.token_hash != two.token_hash
+    assert bytes(one.vault_nonce) != bytes(two.vault_nonce) and bytes(one.vault_blob) != bytes(two.vault_blob)
+    # what is stored does not contain the password, whatever key is tried on it
+    assert VAULT_PASSWORD.encode() not in bytes(one.vault_blob)
+
+
+@pytest.mark.django_db
+def test_issue_refuses_a_vault_password_that_does_not_work(user):
+    _add_config(user, vault_yaml())
+    with pytest.raises(profiles_mod.VaultPasswordError):
+        secrets_store.issue(McpClient(name="zcode", user=user), "nope")
+    assert McpClient.objects.count() == 0 and McpPepper.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_issue_refuses_an_unencrypted_or_missing_config(user):
+    with pytest.raises(profiles_mod.WorkspaceError, match="no synced config"):
+        secrets_store.issue(McpClient(name="zcode", user=user), VAULT_PASSWORD)
+    _add_config(user, plaintext_yaml())
+    with pytest.raises(profiles_mod.WorkspaceError, match="not encrypted"):
+        secrets_store.issue(McpClient(name="zcode", user=user), VAULT_PASSWORD)
+    assert McpClient.objects.count() == 0
+
+
+# ---------------------------------------------------------------- management commands
+
+
+def _cli(*args, stdin=""):
+    out = io.StringIO()
+    with mock.patch("sys.stdin", io.StringIO(stdin)):
+        call_command(*args, stdout=out)
+    return out.getvalue()
+
+
+def _cli_error(*args, stdin=""):
+    with mock.patch("sys.stdin", io.StringIO(stdin)), pytest.raises(CommandError) as e:
+        call_command(*args, stdout=io.StringIO())
+    return str(e.value)
+
+
+def _token_of(output: str) -> str:
+    (token,) = re.findall(r"^token: ([0-9a-f]{64})$", output, flags=re.MULTILINE)
+    return token
+
+
+def _prints_a_token(output: str) -> bool:
+    return re.search(r"^token: [0-9a-f]{64}$", output, flags=re.MULTILINE) is not None
+
+
+@pytest.mark.django_db
+def test_create_prints_the_token_once(user):
+    _add_config(user, vault_yaml())
+    output = _cli("create_mcp_client", "zcode", stdin=VAULT_PASSWORD + "\n")
+    token = _token_of(output)
+    client = McpClient.objects.get(name="zcode")
+    assert client.user == user and client.enabled and client.allowed_groups is None
+    assert secrets_store.token_matches(client, token) and secrets_store.unlock(client, token) == VAULT_PASSWORD
+    assert output.count(token) == 1 and VAULT_PASSWORD not in output
+    assert "no MCP clients" not in _cli("list_mcp_clients")
+    assert not _prints_a_token(_cli("list_mcp_clients"))  # never again
+
+
+@pytest.mark.django_db
+def test_create_takes_groups_and_note(user):
+    _add_config(user, vault_yaml())
+    _cli("create_mcp_client", "home", "--groups", "本地, 云服务器", "--note", "the home agent", stdin=VAULT_PASSWORD + "\n")
+    client = McpClient.objects.get(name="home")
+    assert client.allowed_groups == ["本地", "云服务器"] and client.note == "the home agent"
+    listing = _cli("list_mcp_clients")
+    for expected in ("home", "admin", "enabled", "本地, 云服务器", "the home agent"):
+        assert expected in listing
+
+
+@pytest.mark.django_db
+def test_create_refuses_a_wrong_vault_password(user):
+    _add_config(user, vault_yaml())
+    message = _cli_error("create_mcp_client", "zcode", stdin="not-the-vault-password\n")
+    assert "no MCP client was created" in message and "wrong Tabby vault password" in message
+    assert "not-the-vault-password" not in message  # the attempt is not echoed
+    assert McpClient.objects.count() == 0 and McpPepper.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_create_needs_a_password_on_stdin(user):
+    _add_config(user, vault_yaml())
+    assert "stdin ended before the vault password line" in _cli_error("create_mcp_client", "zcode")
+    assert "vault password is empty" in _cli_error("create_mcp_client", "zcode", stdin="\n")
+    assert McpClient.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_create_refuses_an_unencrypted_config(user):
+    _add_config(user, plaintext_yaml())
+    assert "not encrypted" in _cli_error("create_mcp_client", "zcode", stdin=VAULT_PASSWORD + "\n")
+    assert McpClient.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_same_name_updates_without_a_password(user):
+    _add_config(user, vault_yaml())
+    token = _token_of(_cli("create_mcp_client", "home", "--groups", "本地", stdin=VAULT_PASSWORD + "\n"))
+    output = _cli("create_mcp_client", "home", "--note", "changed my mind")  # no password on stdin
+    client = McpClient.objects.get(name="home")
+    assert secrets_store.token_matches(client, token)  # the token is unchanged
+    assert client.note == "changed my mind" and client.allowed_groups == ["本地"]  # a left-out option keeps its value
+    assert "existing token" in output and "One name is one token" in output and not _prints_a_token(output)
+    _cli("create_mcp_client", "home", "--groups", "", "--disable")
+    client.refresh_from_db()
+    assert client.allowed_groups is None and not client.enabled
+    _cli("create_mcp_client", "home")  # without --disable the client is enabled again
+    client.refresh_from_db()
+    assert client.enabled
+
+
+@pytest.mark.django_db
+def test_reencrypt_keeps_the_token_and_makes_it_work_again(user):
+    cfg = _add_config(user, vault_yaml())
+    token = _token_of(_cli("create_mcp_client", "home", stdin=VAULT_PASSWORD + "\n"))
+    cfg.content = vault_yaml(password="brand-new-vault-password")
+    cfg.save()
+    text, is_err = _call(Client(), token, "list_servers", {})
+    assert is_err and "create_mcp_client 'home' --reencrypt" in text and "brand-new" not in text and token not in text
+
+    output = _cli("create_mcp_client", "home", "--reencrypt", stdin="brand-new-vault-password\r\n" + token + "\n")
+    client = McpClient.objects.get(name="home")
+    assert secrets_store.token_matches(client, token) and secrets_store.unlock(client, token) == "brand-new-vault-password"
+    assert "same token" in output and not _prints_a_token(output) and "brand-new" not in output
+    data, is_err = _call(Client(), token, "list_servers", {})
+    assert not is_err and data["total"] == 8
+
+
+@pytest.mark.django_db
+def test_reencrypt_refuses_a_wrong_token_or_password(user):
+    _add_config(user, vault_yaml())
+    token = _token_of(_cli("create_mcp_client", "home", stdin=VAULT_PASSWORD + "\n"))
+    before = list(McpClient.objects.values_list("token_hash", "vault_nonce", "vault_blob"))
+    message = _cli_error("create_mcp_client", "home", "--reencrypt", stdin="x\n" + "f" * 64 + "\n")
+    assert "not the token" in message
+    message = _cli_error("create_mcp_client", "home", "--reencrypt", stdin="nope\n" + token + "\n")
+    assert "left as it was" in message
+    assert list(McpClient.objects.values_list("token_hash", "vault_nonce", "vault_blob")) == before
+
+
+@pytest.mark.django_db
+def test_rotate_invalidates_the_old_token(user):
+    _add_config(user, vault_yaml())
+    old = _token_of(_cli("create_mcp_client", "home", stdin=VAULT_PASSWORD + "\n"))
+    output = _cli("create_mcp_client", "home", "--rotate", stdin=VAULT_PASSWORD + "\n")
+    new = _token_of(output)
+    assert new != old and "old token stopped working" in output
+    assert _post(Client(), _rpc("tools/list"), token=old).status_code == 401
+    assert _post(Client(), _rpc("tools/list"), token=new).status_code == 200
+
+
+@pytest.mark.django_db
+def test_rotate_and_reencrypt_need_an_existing_client(user):
+    _add_config(user, vault_yaml())
+    assert "no MCP client named" in _cli_error("create_mcp_client", "ghost", "--rotate", stdin=VAULT_PASSWORD + "\n")
+    assert "no MCP client named" in _cli_error("create_mcp_client", "ghost", "--reencrypt", stdin="\n\n")
+    assert McpClient.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_the_user_is_obvious_only_when_there_is_one(user):
+    _add_config(user, vault_yaml())
+    other = type(user).objects.create(username="other")
+    _add_config(other, vault_yaml())
+    message = _cli_error("create_mcp_client", "b", stdin=VAULT_PASSWORD + "\n")
+    assert "several users" in message and "admin" in message and "other" in message
+    _cli("create_mcp_client", "a", "--user", "admin", stdin=VAULT_PASSWORD + "\n")
+    _cli("create_mcp_client", "b", "--user", "Other", stdin=VAULT_PASSWORD + "\n")
+    assert [c.user.username for c in McpClient.objects.order_by("name")] == ["admin", "other"]
+    assert "no user named" in _cli_error("create_mcp_client", "c", "--user", "nobody", stdin=VAULT_PASSWORD + "\n")
+
+
+@pytest.mark.django_db
+def test_an_existing_client_keeps_its_user(user):
+    _add_config(user, vault_yaml())
+    type(user).objects.create(username="other")  # so that --user is not redundant
+    _cli("create_mcp_client", "a", "--user", "admin", stdin=VAULT_PASSWORD + "\n")
+    for extra in ([], ["--rotate"]):
+        message = _cli_error("create_mcp_client", "a", "--user", "other", *extra, stdin=VAULT_PASSWORD + "\n")
+        assert "delete and recreate" in message
+    assert McpClient.objects.get(name="a").user == user
+
+
+@pytest.mark.django_db
+def test_a_disabled_user_gets_no_client(user):
+    user.is_active = False
+    user.save()
+    _add_config(user, vault_yaml())
+    assert "no active user" in _cli_error("create_mcp_client", "a", stdin=VAULT_PASSWORD + "\n")
+    assert "is disabled" in _cli_error("create_mcp_client", "a", "--user", "admin", stdin=VAULT_PASSWORD + "\n")
+
+
+@pytest.mark.django_db
+def test_delete_removes_the_client_and_its_token(user):
+    _add_config(user, vault_yaml())
+    token = _token_of(_cli("create_mcp_client", "home", stdin=VAULT_PASSWORD + "\n"))
+    assert "refusing to delete" in _cli_error("delete_mcp_client", "home")  # no terminal, no --yes
+    assert "no MCP client named" in _cli_error("delete_mcp_client", "ghost", "--yes")
+    assert "deleted" in _cli("delete_mcp_client", "home", "--yes")
+    assert not McpClient.objects.filter(name="home").exists() and McpPepper.objects.count() == 1  # the pepper stays
+    assert _post(Client(), _rpc("tools/list"), token=token).status_code == 401
+
+
+class _Terminal(io.StringIO):
+    """stdin as a terminal: the commands may ask questions on it."""
+
+    def isatty(self):
+        return True
+
+
+@pytest.mark.django_db
+def test_delete_asks_before_deleting_on_a_terminal(user):
+    _add_config(user, vault_yaml())
+    _cli("create_mcp_client", "home", stdin=VAULT_PASSWORD + "\n")
+    for answer, expected in (("n", "aborted"), ("", "aborted"), ("y", "deleted")):
+        with mock.patch("sys.stdin", _Terminal()), mock.patch("builtins.input", return_value=answer) as ask:
+            output = io.StringIO()
+            call_command("delete_mcp_client", "home", stdout=output)
+        assert expected in output.getvalue()
+        assert "Delete MCP client 'home'?" in ask.call_args[0][0]
+    assert not McpClient.objects.filter(name="home").exists()
 
 
 # ---------------------------------------------------------------- MCP endpoint helpers
@@ -750,14 +1279,11 @@ def _rpc(method, params=None, id=1):
     return body
 
 
-def _post(client, body, token=None, vault_password=VAULT_PASSWORD):
+def _post(client, body, token=None):
     kwargs = {"content_type": "application/json"}
     if token:
         kwargs["HTTP_AUTHORIZATION"] = f"Bearer {token}"
-    # the endpoint fixtures use the encrypted store; the test about a missing
-    # password passes vault_password=None
-    with override_settings(MCP_VAULT_PASSWORD=vault_password):
-        return client.post("/mcp", json.dumps(body), **kwargs)
+    return client.post("/mcp", json.dumps(body), **kwargs)
 
 
 def _call(client, token, name, arguments):
@@ -769,8 +1295,11 @@ def _call(client, token, name, arguments):
     return (text if is_error else json.loads(text)), is_error
 
 
-def _client(name="tester", groups=None):
-    return McpClient.objects.create(name=name, allowed_groups=groups)
+def _client(user, name="tester", groups=None, password=VAULT_PASSWORD):
+    """A client with a working token; the token is kept as `client.token`."""
+    client = McpClient(name=name, user=user, allowed_groups=groups)
+    client.token = secrets_store.issue(client, password)
+    return client
 
 
 # ---------------------------------------------------------------- MCP endpoint
@@ -786,20 +1315,75 @@ def test_endpoint_requires_auth(user):
 
 
 @pytest.mark.django_db
+def test_sync_token_does_not_open_mcp(user):
+    _add_config(user, vault_yaml())
+    c = _client(user)
+    for token in (user.config_sync_token, user.config_sync_token.upper(), "f" * 64):
+        r = _post(Client(), _rpc("tools/call", {"name": "list_servers", "arguments": {}}), token=token)
+        assert r.status_code == 401 and r.json()["error"]["message"] == "invalid MCP client token"
+    assert _post(Client(), _rpc("tools/list"), token=c.token).status_code == 200
+
+
+@pytest.mark.django_db
+def test_authentication_ignores_the_request_user(user):
+    """A sync token in the request logs that user in (TokenMiddleware); an
+    MCP token always acts for the user it was issued for."""
+    _add_config(user, vault_yaml())
+    c = _client(user)
+    other = type(user).objects.create(username="other")
+    request = RequestFactory().post("/mcp", HTTP_AUTHORIZATION=f"Bearer {c.token}")
+    request.user = other
+    found_user, found_client, vault_password = views._authenticate(request)
+    assert found_user == user and found_client == c and vault_password == VAULT_PASSWORD
+
+
+@pytest.mark.django_db
+def test_a_disabled_client_or_user_is_rejected(user):
+    _add_config(user, vault_yaml())
+    c = _client(user)
+    c.enabled = False
+    c.save()
+    r = _post(Client(), _rpc("tools/list"), token=c.token)
+    assert r.status_code == 401 and r.json()["error"]["message"] == "invalid MCP client token"
+    c.enabled = True
+    c.save()
+    user.is_active = False
+    user.save()
+    r = _post(Client(), _rpc("tools/list"), token=c.token)
+    assert r.status_code == 401 and "disabled" in r.json()["error"]["message"]
+
+
+@pytest.mark.django_db
+def test_an_unreadable_vault_password_asks_to_reencrypt(user):
+    _add_config(user, vault_yaml())
+    c = _client(user)
+    c.vault_blob = b"damaged" * 4
+    c.save()
+    r = _post(Client(), _rpc("tools/list"), token=c.token)
+    assert r.status_code == 403
+    error = r.json()["error"]
+    assert error["code"] == -32002 and "create_mcp_client 'tester' --reencrypt" in error["message"]
+    for secret in (VAULT_PASSWORD, c.token):
+        assert secret not in r.content.decode()
+
+
+@pytest.mark.django_db
 def test_endpoint_get_405(user):
     assert Client().get("/mcp").status_code == 405
 
 
 @pytest.mark.django_db
 def test_endpoint_notification_202(user):
-    c = _client()
+    _add_config(user, vault_yaml())
+    c = _client(user)
     r = _post(Client(), {"jsonrpc": "2.0", "method": "notifications/initialized"}, token=c.token)
     assert r.status_code == 202
 
 
 @pytest.mark.django_db
 def test_initialize_and_tools_list(user):
-    c = _client()
+    _add_config(user, vault_yaml())
+    c = _client(user)
     r = _post(Client(), _rpc("initialize", {"protocolVersion": "2024-11-05"}), token=c.token)
     result = r.json()["result"]
     assert result["protocolVersion"] == "2024-11-05"
@@ -807,16 +1391,19 @@ def test_initialize_and_tools_list(user):
     assert "tools" in result["capabilities"]
 
     r = _post(Client(), _rpc("tools/list"), token=c.token)
-    tools = r.json()["result"]["tools"]
-    assert {t["name"] for t in tools} == {"list_servers", "ssh_exec", "sftp_read", "sftp_write"}
-    for t in tools:
+    tools = {t["name"]: t for t in r.json()["result"]["tools"]}
+    assert set(tools) == {"list_servers", "ssh_exec", "sftp_read", "sftp_write"}
+    for t in tools.values():
         assert "inputSchema" in t
+    for name in ("ssh_exec", "sftp_read"):
+        assert "max_bytes" in tools[name]["inputSchema"]["properties"]
+    assert "max_bytes" not in tools["sftp_write"]["inputSchema"]["properties"]
 
 
 @pytest.mark.django_db
 def test_list_servers_unrestricted(user):
     _add_config(user, vault_yaml())
-    c = _client("all")  # allowed_groups None
+    c = _client(user, "all")  # allowed_groups None
     data, is_err = _call(Client(), c.token, "list_servers", {})
     assert not is_err
     assert data["total"] == 8
@@ -833,14 +1420,23 @@ def test_list_servers_unrestricted(user):
         "unresolved_keys": 0,
     }
     text = json.dumps(data, ensure_ascii=False)
-    for secret in (PASSWORD_1, SHARED_PASSWORD, KEY2_PASSPHRASE, "PRIVATE KEY", "svc-pw"):
+    for secret in NO_SECRETS:
         assert secret not in text
+
+
+@pytest.mark.django_db
+def test_list_servers_leaves_out_presentation_fields(user):
+    _add_config(user, vault_yaml())
+    data, is_err = _call(Client(), _client(user).token, "list_servers", {})
+    assert not is_err
+    for s in data["servers"]:
+        assert set(s) == {"id", "name", "group", "group_path", "host", "port", "user", "jump_host", "auth"}
 
 
 @pytest.mark.django_db
 def test_list_servers_group_filtered(user):
     _add_config(user, vault_yaml())
-    c = _client("home-only", ["本地"])
+    c = _client(user, "home-only", ["本地"])
     data, is_err = _call(Client(), c.token, "list_servers", {})
     assert not is_err
     assert data["total"] == 3
@@ -848,16 +1444,34 @@ def test_list_servers_group_filtered(user):
     assert data["restricted_to_groups"] == ["本地"]
 
     # by group id, and a parent group covering its subgroup
-    by_id = _call(Client(), _client("by-id", [G_SUB]).token, "list_servers", {})[0]
+    by_id = _call(Client(), _client(user, "by-id", [G_SUB]).token, "list_servers", {})[0]
     assert sorted(s["name"] for s in by_id["servers"]) == ["dup", "key-host"]
-    nested = _call(Client(), _client("nested", ["云服务器"]).token, "list_servers", {})[0]
+    nested = _call(Client(), _client(user, "nested", ["云服务器"]).token, "list_servers", {})[0]
     assert sorted(s["name"] for s in nested["servers"]) == ["auto-host", "dup", "key-host"]
+
+
+@pytest.mark.django_db
+def test_a_client_sees_its_own_users_servers(user):
+    other = type(user).objects.create(username="other")
+    _add_config(user, vault_yaml())
+    conf = store()
+    conf["profiles"] = [p for p in conf["profiles"] if p["id"] in (ID_KEY, ID_AUTO)]
+    _add_config(other, vault_yaml(conf))
+    mine = _call(Client(), _client(user, "mine").token, "list_servers", {})[0]
+    theirs = _client(other, "theirs")
+    assert len(mine["servers"]) == 8
+    assert sorted(s["name"] for s in _call(Client(), theirs.token, "list_servers", {})[0]["servers"]) == ["auto-host", "key-host"]
+    # the token of one user is of no use on another user's vault password
+    conf = store()
+    _add_config(other, vault_yaml(conf, password="someone-elses-vault"))
+    text, is_err = _call(Client(), theirs.token, "list_servers", {})
+    assert is_err and "--reencrypt" in text
 
 
 @pytest.mark.django_db
 def test_ssh_exec_denied_for_other_group(user):
     _add_config(user, vault_yaml())
-    c = _client("home-only", ["本地"])
+    c = _client(user, "home-only", ["本地"])
     with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run") as run:
         text, is_err = _call(Client(), c.token, "ssh_exec", {"server": "key-host", "command": "id"})
     assert is_err and "not in this client's allowed groups" in text and "云服务器 / 香港" in text
@@ -867,10 +1481,8 @@ def test_ssh_exec_denied_for_other_group(user):
 @pytest.mark.django_db
 def test_ssh_exec_uses_resolved_real_layout(user):
     _add_config(user, vault_yaml())
-    c = _client()
-    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(
-        sshops, "_run", return_value=(0, b"uid=1001(gyf) gid=1001(gyf)\n", b"")
-    ) as run:
+    c = _client(user)
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", return_value=_ran(b"uid=1001(gyf) gid=1001(gyf)\n")) as run:
         data, is_err = _call(Client(), c.token, "ssh_exec", {"server": "pw-host", "command": "id"})
     assert not is_err and data["exit_code"] == 0 and "uid=1001(gyf)" in data["stdout"]
     args = run.call_args[0][0]
@@ -881,10 +1493,8 @@ def test_ssh_exec_uses_resolved_real_layout(user):
 @pytest.mark.django_db
 def test_ssh_exec_group_name_selector(user):
     _add_config(user, vault_yaml())
-    c = _client("sub-only", ["香港"])
-    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(
-        sshops, "_run", return_value=(0, b"", b"")
-    ) as run:
+    c = _client(user, "sub-only", ["香港"])
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", return_value=_ran()) as run:
         _, is_err = _call(Client(), c.token, "ssh_exec", {"server": "香港/dup", "command": "id"})
     assert not is_err
     assert run.call_args[0][0][-2] == "root@192.0.2.80"
@@ -893,7 +1503,7 @@ def test_ssh_exec_group_name_selector(user):
 @pytest.mark.django_db
 def test_ssh_exec_errors_before_any_connection(user):
     _add_config(user, vault_yaml())
-    c = _client()
+    c = _client(user)
     with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run") as run:
         text, is_err = _call(Client(), c.token, "ssh_exec", {"server": "nope", "command": "x"})
         assert is_err and "not found" in text and "pw-host" in text
@@ -907,9 +1517,9 @@ def test_ssh_exec_errors_before_any_connection(user):
 @pytest.mark.django_db
 def test_ssh_exec_reports_ssh_failure(user):
     _add_config(user, vault_yaml())
-    c = _client()
+    c = _client(user)
     with override_settings(MCP_CONNECT_MODE="auto", MCP_GATEWAY_URL="ws://gw:9000"), mock.patch.object(
-        sshops, "_run", return_value=(255, b"", b"Permission denied (password).\n")
+        sshops, "_run", return_value=_ran(err=b"Permission denied (password).\n", code=255)
     ) as run:
         # the host rejected the login: that is the command's result, not a relay
         # failure, so it is neither an error nor retried over a direct connection
@@ -920,29 +1530,61 @@ def test_ssh_exec_reports_ssh_failure(user):
 
 
 @pytest.mark.django_db
-def test_sync_token_has_full_access(user):
-    _add_config(user, plaintext_yaml())
-    r = _post(Client(), _rpc("tools/call", {"name": "list_servers", "arguments": {}}), token=user.config_sync_token)
-    data = json.loads(r.json()["result"]["content"][0]["text"])
-    assert data["total"] == 8
+def test_max_bytes_reaches_the_ssh_layer(user):
+    _add_config(user, vault_yaml())
+    c = _client(user)
+    with override_settings(MCP_CONNECT_MODE="direct"), mock.patch.object(sshops, "_run", side_effect=_printed(b"0123456789")):
+        data, _ = _call(Client(), c.token, "ssh_exec", {"server": "pw-host", "command": "id", "max_bytes": 6})
+        assert data["stdout"] == "012345" and data["truncated"] is True and data["stdout_bytes"] == 10
+        assert "max_bytes=6" in data["note"]
+        data, _ = _call(Client(), c.token, "sftp_read", {"server": "pw-host", "path": "x", "max_bytes": "8"})
+        assert data["content"] == "01234567" and data["truncated"] is True and data["size"] == 10
+        assert "max_bytes=8" in data["note"]
+        data, _ = _call(Client(), c.token, "sftp_read", {"server": "pw-host", "path": "x"})
+        assert data["content"] == "0123456789" and data["truncated"] is False and "note" not in data
+
+
+@pytest.mark.django_db
+def test_changed_vault_password_is_a_tool_error_with_a_hint(user):
+    cfg = _add_config(user, vault_yaml())
+    c = _client(user)
+    cfg.content = vault_yaml(password="rotated-in-tabby")
+    cfg.save()
+    text, is_err = _call(Client(), c.token, "list_servers", {})
+    assert is_err and "wrong Tabby vault password" in text and "create_mcp_client 'tester' --reencrypt" in text
+    assert "rotated-in-tabby" not in text and VAULT_PASSWORD not in text and c.token not in text
+    # methods that do not read the config keep working
+    assert _post(Client(), _rpc("tools/list"), token=c.token).status_code == 200
+
+
+@pytest.mark.django_db
+def test_workspace_errors_surface_as_tool_errors(user):
+    cfg = _add_config(user, vault_yaml())
+    token = _client(user).token
+    cfg.content = "profiles: [unclosed"
+    cfg.save()
+    text, is_err = _call(Client(), token, "list_servers", {})
+    assert is_err and "not valid YAML" in text and "--reencrypt" not in text
+    cfg.delete()
+    text, is_err = _call(Client(), token, "list_servers", {})
+    assert is_err and "no synced config found" in text
 
 
 @pytest.mark.django_db
 def test_unknown_method(user):
-    _client()
-    r = _post(Client(), _rpc("bogus/method"), token=McpClient.objects.first().token)
+    _add_config(user, vault_yaml())
+    c = _client(user)
+    r = _post(Client(), _rpc("bogus/method"), token=c.token)
     assert r.json()["error"]["code"] == -32601
 
 
 @pytest.mark.django_db
-def test_workspace_error_surfaces_as_tool_error(user):
-    _add_config(user, vault_yaml())  # encrypted, no password set
-    c = _client()
-    r = _post(
-        Client(),
-        _rpc("tools/call", {"name": "list_servers", "arguments": {}}),
-        token=c.token,
-        vault_password=None,
-    )
-    result = r.json()["result"]
-    assert result["isError"] and "MCP_VAULT_PASSWORD" in result["content"][0]["text"]
+def test_admin_shows_no_secrets(user):
+    from django.contrib import admin
+
+    model_admin = admin.site._registry[McpClient]
+    request = RequestFactory().get("/admin/")
+    request.user = mock.Mock()  # a superuser
+    shown = set(model_admin.get_fields(request))
+    assert shown == {"name", "user", "note", "allowed_groups", "enabled", "created_at", "modified_at"}
+    assert set(model_admin.list_display) == {"name", "note", "user", "enabled", "allowed_groups", "created_at"}

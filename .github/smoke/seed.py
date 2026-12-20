@@ -1,6 +1,6 @@
 """Seed a smoke-test tabby-web container with a synthetic encrypted config.
 
-Prints one line:  SMOKE_IDENTITIES {"sync_token": ..., "all": ..., "home": ...}
+Prints one line:  SMOKE_IDENTITIES {"sync_token": ...}
 
 Run inside the container, with SMOKE_VAULT_PASSWORD, SMOKE_KEY1 and
 SMOKE_KEY2 set, as:
@@ -10,6 +10,9 @@ SMOKE_KEY2 set, as:
 The config is Tabby's real layout (it is derived from the test fixtures), so
 the MCP server has to resolve groups, users and credentials exactly as it
 would for a real synced config.
+
+The MCP tokens are not made here: run.sh issues them with create_mcp_client,
+the way an administrator does, so that command is exercised as well.
 """
 
 import json
@@ -23,7 +26,6 @@ django.setup()
 
 from django.contrib.auth import get_user_model  # noqa: E402
 
-from tabby.app.mcp_server.models import McpClient  # noqa: E402
 from tabby.app.mcp_server.tests import ID_AUTO, ID_KEY, ID_PW, K1, K2, store, vault_yaml  # noqa: E402
 from tabby.app.models import Config  # noqa: E402
 
@@ -64,16 +66,4 @@ config = Config.objects.create(user=user, name="smoke", content=vault_yaml(conf,
 user.active_config = config
 user.save()
 
-all_client, _ = McpClient.objects.get_or_create(name="smoke-all")
-home_client, _ = McpClient.objects.get_or_create(name="smoke-home", defaults={"allowed_groups": ["本地"]})
-
-print(
-    "SMOKE_IDENTITIES "
-    + json.dumps(
-        {
-            "sync_token": user.config_sync_token,
-            "all": all_client.token,
-            "home": home_client.token,
-        }
-    )
-)
+print("SMOKE_IDENTITIES " + json.dumps({"sync_token": user.config_sync_token}))

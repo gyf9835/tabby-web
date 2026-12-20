@@ -3,6 +3,10 @@
 No real data: the servers, groups and credentials come from the test fixtures
 in tabby/app/mcp_server/tests.py. Only `key-host` is reachable from this
 machine (it points at dev_sshd.py, the fake sshd on 127.0.0.1:2201).
+
+The dev tokens are issued the way create_mcp_client issues them. A token is
+stored as a hash only, so a client that exists already is left alone: its
+token keeps working as long as the vault password below does not change.
 """
 import os
 import sys
@@ -15,6 +19,7 @@ django.setup()
 
 # Django has to be set up before any model can be imported
 from django.contrib.auth import get_user_model  # noqa: E402
+from tabby.app.mcp_server import secrets_store  # noqa: E402
 from tabby.app.mcp_server.models import McpClient  # noqa: E402
 from tabby.app.mcp_server.tests import ID_KEY, K1, store, vault_yaml  # noqa: E402
 from tabby.app.models import Config  # noqa: E402
@@ -51,9 +56,10 @@ if not user.password:
 user.active_config = config
 user.save()
 
-all_client, _ = McpClient.objects.get_or_create(name="dev-all")
-home_client, _ = McpClient.objects.get_or_create(name="dev-home", defaults={"allowed_groups": ["本地"]})
-
-print("sync_token:", user.config_sync_token[:16], "...")
-print("dev-all token:", all_client.token, "(all groups)")
-print("dev-home token:", home_client.token, "groups:", home_client.allowed_groups)
+for name, groups in (("dev-all", None), ("dev-home", ["本地"])):
+    if McpClient.objects.filter(name=name).exists():
+        print(f"{name}: exists already, its token is unchanged")
+        continue
+    client = McpClient(name=name, user=user, allowed_groups=groups)
+    token = secrets_store.issue(client, VAULT_PASSWORD)
+    print(f"{name} token:", token, "groups:", groups or "(all)")

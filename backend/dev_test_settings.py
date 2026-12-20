@@ -36,7 +36,6 @@ USE_TZ = True
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
 
 # MCP settings (read dynamically by the app; tests override via settings)
-MCP_VAULT_PASSWORD = os.getenv("MCP_VAULT_PASSWORD")
 MCP_GATEWAY_URL = os.getenv("MCP_GATEWAY_URL", "")
 MCP_GATEWAY_TOKEN = os.getenv("MCP_GATEWAY_TOKEN", "")
 MCP_CONNECT_MODE = os.getenv("MCP_CONNECT_MODE", "gateway")

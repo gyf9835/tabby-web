@@ -4,9 +4,10 @@ Stateless streamable-HTTP implementation (JSON responses only, no SSE):
 exposes the user's synced Tabby SSH profiles as MCP tools.
 
 Auth:
-  - Authorization: Bearer <McpClient.token>   (per-client, group-scoped)
-  - Authorization: Bearer <user.config_sync_token>  (full access, admin)
+  Authorization: Bearer <McpClient token>
 
+A token is looked up by its hash. It belongs to one user and carries that
+user's Tabby vault password, sealed for the token itself (secrets_store.py).
 Clients see different server sets via McpClient.allowed_groups (Tabby profile
 groups); this pairs with mcpjungle registering the same URL once per token.
 """
@@ -20,6 +21,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from . import profiles as profiles_mod
 from . import sshops
+from . import secrets_store
 from .models import McpClient
 
 logger = logging.getLogger(__name__)
@@ -36,42 +38,39 @@ class RpcError(Exception):
         self.code = code
 
 
+def _reencrypt_hint(client) -> str:
+    return f"Ask the tabby-web administrator to run `create_mcp_client '{client.name}' --reencrypt`."
+
+
 def _authenticate(request):
-    """Returns (user, client_or_None, allowed_groups_or_None) or raises RpcError."""
+    """Returns (user, client, vault_password), or raises RpcError: -32001 for a
+    bad or disabled token, -32002 when the vault password sealed for the token
+    cannot be opened (the message never carries a secret)."""
     header = request.META.get("HTTP_AUTHORIZATION", "")
     parts = header.split()
     if len(parts) != 2 or parts[0].lower() != "bearer":
         raise RpcError("Authorization: Bearer <token> required", code=-32001)
     token = parts[1]
 
-    from tabby.app.models import User
-
-    client = McpClient.objects.filter(token=token, enabled=True).first()
-    if client:
-        u = getattr(request, "user", None)
-        user = u if getattr(u, "is_authenticated", False) else None
-        return user, client, client.allowed_groups
-
-    user = User.objects.filter(config_sync_token=token, is_active=True).first()
-    if user:
-        return user, None, None  # sync token = full access
-    raise RpcError("invalid MCP client token", code=-32001)
-
-
-def _user_for_client(user, client):
-    """McpClient tokens are not user sessions; resolve the owning user via
-    the (single) config that has profiles."""
-    if user and getattr(user, "pk", None):
-        return user
-    from tabby.app.models import User
-
-    return User.objects.filter(is_active=True).order_by("id").first()
+    client = (
+        McpClient.objects.select_related("user")
+        .filter(token_hash=secrets_store.hash_token(token), enabled=True)
+        .first()
+    )
+    if client is None:
+        raise RpcError("invalid MCP client token", code=-32001)
+    if not client.user.is_active:
+        raise RpcError("the user behind this MCP token is disabled", code=-32001)
+    try:
+        return client.user, client, secrets_store.unlock(client, token)
+    except secrets_store.SecretError as e:
+        raise RpcError(f"{e}. {_reencrypt_hint(client)}", code=-32002)
 
 
 def _ensure_allowed(client, server: dict):
     """A group-restricted client may only act on servers in those groups
     (a server in a subgroup counts as being in the parent group too)."""
-    if client is None or client.allowed_groups is None:
+    if client.allowed_groups is None:
         return
     if not profiles_mod.group_allowed(server, profiles_mod.normalize_allowed(client.allowed_groups)):
         where = server["group_path"] or "no group"
@@ -82,12 +81,24 @@ def _ensure_allowed(client, server: dict):
 
 _SERVER_HINT = "server name, id, or 'group/name' from list_servers"
 
+
+def _max_bytes_property(what: str) -> dict:
+    return {
+        "type": "integer",
+        "description": (
+            f"at most this many bytes {what} to return (default {sshops.DEFAULT_MAX_BYTES}; "
+            f"anything larger counts as {sshops.MAX_BYTES_LIMIT}). Output beyond it is dropped, "
+            "and the result then says so with `truncated` and the original size"
+        ),
+    }
+
+
 _TOOLS = [
     {
         "name": "list_servers",
         "description": (
             "List the SSH servers this client may use, as synced from the Tabby "
-            "config server, with their Tabby group path, icon and color. "
+            "config server, with their Tabby group path. "
             "Auth info is summarized (never the credentials themselves)."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -105,6 +116,7 @@ _TOOLS = [
                 "server": {"type": "string", "description": _SERVER_HINT},
                 "command": {"type": "string", "description": "shell command to run"},
                 "timeout_s": {"type": "integer", "description": "timeout in seconds (default 30, max 240)"},
+                "max_bytes": _max_bytes_property("each of stdout and of stderr"),
             },
             "required": ["server", "command"],
             "additionalProperties": False,
@@ -112,12 +124,16 @@ _TOOLS = [
     },
     {
         "name": "sftp_read",
-        "description": "Read a file from a Tabby-managed SSH server over SSH (text, or base64 if binary; max 4 MB).",
+        "description": (
+            "Read a file from a Tabby-managed SSH server over SSH (text, or base64 if binary). "
+            "Large files come back as their first part, flagged `truncated`."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "server": {"type": "string", "description": _SERVER_HINT},
                 "path": {"type": "string"},
+                "max_bytes": _max_bytes_property("of the file"),
             },
             "required": ["server", "path"],
             "additionalProperties": False,
@@ -155,16 +171,20 @@ def _tool_result(text: str, is_error: bool = False) -> dict:
     return out
 
 
-def _call_tool(user, client, name: str, args: dict) -> dict:
+def _call_tool(user, client, vault_password, name: str, args: dict) -> dict:
     try:
-        ws = profiles_mod.load_workspace(user)
+        ws = profiles_mod.load_workspace(user, vault_password)
+    except profiles_mod.VaultPasswordError as e:
+        return _tool_result(
+            f"{e}: the Tabby vault password was changed after this token was issued. "
+            f"{_reencrypt_hint(client)}",
+            is_error=True,
+        )
     except profiles_mod.WorkspaceError as e:
         return _tool_result(str(e), is_error=True)
 
     if name == "list_servers":
-        return _tool_result(
-            json.dumps(sshops.list_servers(ws, client.allowed_groups if client else None), ensure_ascii=False)
-        )
+        return _tool_result(json.dumps(sshops.list_servers(ws, client.allowed_groups), ensure_ascii=False))
 
     if name not in ("ssh_exec", "sftp_read", "sftp_write"):
         return _tool_result(f"unknown tool: {name}", is_error=True)
@@ -186,14 +206,14 @@ def _call_tool(user, client, name: str, args: dict) -> dict:
         timeout_s = int(args.get("timeout_s") or 30)
         timeout_s = max(1, min(timeout_s, MAX_TIMEOUT_S))
         try:
-            result = sshops.ssh_exec(server, command, timeout_s)
+            result = sshops.ssh_exec(server, command, timeout_s, args.get("max_bytes"))
         except sshops.SshError as e:
             return _tool_result(f"ssh_exec failed: {e}", is_error=True)
         return _tool_result(json.dumps(result, ensure_ascii=False))
 
     if name == "sftp_read":
         try:
-            result = sshops.ssh_read_file(server, str(args.get("path", "")))
+            result = sshops.ssh_read_file(server, str(args.get("path", "")), args.get("max_bytes"))
         except sshops.SshError as e:
             return _tool_result(f"sftp_read failed: {e}", is_error=True)
         return _tool_result(json.dumps(result, ensure_ascii=False))
@@ -214,7 +234,7 @@ def _call_tool(user, client, name: str, args: dict) -> dict:
     return _tool_result(json.dumps(result, ensure_ascii=False))
 
 
-def _dispatch(user, client, method: str, params: dict):
+def _dispatch(user, client, vault_password, method: str, params: dict):
     if method == "initialize":
         return {
             "protocolVersion": PROTOCOL_VERSION,
@@ -228,7 +248,7 @@ def _dispatch(user, client, method: str, params: dict):
     if method == "tools/call":
         name = str(params.get("name", ""))
         args = params.get("arguments") or {}
-        return _call_tool(user, client, name, args)
+        return _call_tool(user, client, vault_password, name, args)
     raise RpcError(f"method not found: {method}", code=-32601)
 
 
@@ -238,11 +258,11 @@ def mcp_endpoint(request):
         return HttpResponse(status=405)
 
     try:
-        user, client, _groups = _authenticate(request)
+        user, client, vault_password = _authenticate(request)
     except RpcError as e:
         return JsonResponse(
             {"jsonrpc": "2.0", "id": None, "error": {"code": e.code, "message": str(e)}},
-            status=401,
+            status=401 if e.code == -32001 else 403,
         )
 
     try:
@@ -264,14 +284,8 @@ def mcp_endpoint(request):
     if req_id is None:  # notification
         return HttpResponse(status=202)
 
-    owner = _user_for_client(user, client)
-    if owner is None:
-        return JsonResponse(
-            {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "no active user with a synced config"}}
-        )
-
     try:
-        result = _dispatch(owner, client, method, params)
+        result = _dispatch(user, client, vault_password, method, params)
     except RpcError as e:
         return JsonResponse({"jsonrpc": "2.0", "id": req_id, "error": {"code": e.code, "message": str(e)}})
     except Exception as e:  # noqa: BLE001
