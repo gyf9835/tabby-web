@@ -561,6 +561,41 @@ def test_argv_encrypted_key_is_unlocked():
     serialization.load_pem_private_key(body.encode(), password=None)
 
 
+def test_argv_crlf_keys_are_normalized():
+    """Key files saved on Windows often have CRLF line endings."""
+    crlf_secrets = [dict(s, value=s["value"].replace("\n", "\r\n")) if s["type"] == "file" else s for s in SECRETS]
+
+    _args, _env, keys = _argv(
+        profiles_mod.auth_spec({"auth": "publicKey", "user": "r", "host": "h", "port": 22, "privateKeys": ["vault://" + K1]}, crlf_secrets)
+    )
+    assert list(keys.values()) == [KEY1_PEM]
+
+    _args, _env, keys = _argv(
+        profiles_mod.auth_spec({"auth": "publicKey", "user": "o", "host": "h", "port": 22, "privateKeys": [K2]}, crlf_secrets)
+    )
+    (body,) = keys.values()
+    assert "\r" not in body
+    serialization.load_pem_private_key(body.encode(), password=None)
+
+
+def test_argv_key_without_final_newline():
+    """Keys pasted into Tabby's vault usually have no final newline; OpenSSH
+    cannot load those as they are."""
+    stripped = [dict(s, value=s["value"].rstrip("\n")) if s["type"] == "file" else s for s in SECRETS]
+
+    _args, _env, keys = _argv(
+        profiles_mod.auth_spec({"auth": "publicKey", "user": "r", "host": "h", "port": 22, "privateKeys": ["vault://" + K1]}, stripped)
+    )
+    assert list(keys.values()) == [KEY1_PEM]
+
+    _args, _env, keys = _argv(
+        profiles_mod.auth_spec({"auth": "publicKey", "user": "o", "host": "h", "port": 22, "privateKeys": [K2]}, stripped)
+    )
+    (body,) = keys.values()
+    assert body.endswith("-----END PRIVATE KEY-----\n")
+    serialization.load_pem_private_key(body.encode(), password=None)
+
+
 def test_argv_auto_key_and_password():
     args, env, _keys = _argv(
         profiles_mod.auth_spec({"auth": None, "user": "ops", "host": "192.0.2.30", "port": 22, "privateKeys": [K2]}, SECRETS)

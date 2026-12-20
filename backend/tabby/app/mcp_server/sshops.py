@@ -78,12 +78,21 @@ def _base_ssh_opts() -> list:
     ]
 
 
+def _lf(text: str) -> str:
+    """Private keys as Tabby stores them are not always well-formed for
+    OpenSSH: files saved on Windows have CRLF line endings, pasted keys often
+    lack the final newline. Tabby's own SSH client accepts both, OpenSSH
+    rejects both ("error in libcrypto")."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text if text.endswith("\n") else text + "\n"
+
+
 def _unlock_key(text: str, passphrase) -> str:
     """Strip a private key's passphrase in-process (no ssh-keygen, nothing in
     argv). Returns the key as an unencrypted PKCS#8 PEM."""
     from cryptography.hazmat.primitives import serialization
 
-    key = serialization.load_ssh_private_key(text.encode("utf-8"), password=passphrase.encode("utf-8"))
+    key = serialization.load_ssh_private_key(_lf(text).encode("utf-8"), password=passphrase.encode("utf-8"))
     return key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -95,7 +104,7 @@ def _write_keyfile(text: str, keyfiles: list) -> str:
     fd, path = tempfile.mkstemp(prefix="mcpkey-", suffix=".pem")
     # newline="" keeps the key byte-exact (Windows text mode would break it)
     with os.fdopen(fd, "w", newline="") as f:
-        f.write(text)
+        f.write(_lf(text))
     os.chmod(path, 0o600)
     keyfiles.append(path)
     return path
