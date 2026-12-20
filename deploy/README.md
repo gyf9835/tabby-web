@@ -63,13 +63,20 @@ openssl rand -hex 32    # → DJANGO_SECRET_KEY
 openssl rand -hex 16    # → GATEWAY_TOKEN
 ```
 
-必填的三项：
+必填的设置：
 
 - `DJANGO_SECRET_KEY`：登录会话的签名密钥。不设置时 compose 会拒绝启动（旧实例没设它，且开着 `DEBUG`）。
 - `GATEWAY_TOKEN`：网关和 tabby-web 共用，**新生成，不要复用旧值**。Tabby 客户端里的
   "custom connection gateway token" 也要同步改成新值。
 - `MCP_VAULT_PASSWORD`：Tabby 的保险库（Vault）密码。Tabby 只在开启加密时才同步 SSH 密码和私钥，
   所以没有它 MCP 工具就登录不了任何服务器。
+- 登录方式：没有配置任何 OAuth 提供方时，网页端只有开了本地账号登录才有入口。`.env` 里设
+  `LOCAL_AUTH_ENABLED=true`；第一次再用 `LOCAL_AUTH_REGISTRATION_ENABLED=true` 注册账号，之后把注册关掉。
+  想让数据库里已有的账号也能这样登录，先给它设个密码：
+
+  ```sh
+  docker compose exec tabby /manage.sh shell -c "from django.contrib.auth import get_user_model as g; u=g().objects.get(username='用户名'); u.set_password('新密码'); u.save()"
+  ```
 
 ### 2.3 先在数据卷副本上演练（强烈建议）
 
@@ -92,7 +99,8 @@ docker compose -p tabby-rehearsal down && docker volume rm tabby-web_rehearsal
 ### 2.4 正式切换
 
 ```sh
-docker rm tabby-web-tabby-1                 # 旧容器；数据在数据卷里，不会丢
+docker ps -a --filter name=tabby-web                               # 旧的 tabby / gateway 容器叫什么
+docker rm -f tabby-web-tabby-1 tabby-web-tabby-connection-gateway-1  # 数据在数据卷里，不会丢
 docker compose pull
 docker compose up -d
 docker compose logs -f tabby
