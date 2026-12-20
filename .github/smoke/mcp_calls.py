@@ -97,8 +97,9 @@ def main():
     check("GET /api/1/versions lists a web client", status == 200 and bool(versions), f"{versions}")
     if args.bundled:
         check(f"bundled web client is {args.bundled}", args.bundled in versions, f"{versions}")
-        status, _ = http(base + f"/app-dist/{args.bundled}/tabby-core/package.json")
-        check("bundled web client files are served", status == 200, f"status={status}")
+        for name in ("tabby-core/package.json", "tabby-core/dist/index.js", "tabby-web-container/package.json"):
+            status, _ = http(base + f"/app-dist/{args.bundled}/{name}")
+            check(f"bundled web client file is served: {name}", status == 200, f"status={status}")
 
     # ---- MCP endpoint ----
     anonymous = Mcp(args.url)
@@ -147,9 +148,14 @@ def main():
         str(out)[:300],
     )
     is_error, out = exec_on(client, "auto-host", "whoami")
+    # auto-host also has a password: a key that ssh cannot load would go
+    # unnoticed unless stderr is empty (run.sh checks the sshd log as well)
     check(
-        "ssh_exec with a passphrase-protected key (unlocked in-process)",
-        not is_error and out.get("stdout", "").strip() == "smoke" and out.get("via") == "gateway",
+        "ssh_exec with a passphrase-protected key (unlocked in-process) via the gateway",
+        not is_error
+        and out.get("stdout", "").strip() == "smoke"
+        and out.get("via") == "gateway"
+        and out.get("stderr", "").strip() == "",
         str(out)[:300],
     )
 

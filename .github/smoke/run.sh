@@ -53,6 +53,9 @@ docker run --rm "$IMAGE" sh -c '
 
 PY_VERSION="$(docker run --rm "$IMAGE" sh -c '/venv/*/bin/python -V' 2>&1)"
 say "unit tests on the image's own Python ($PY_VERSION)"
+docker run --rm "$IMAGE" sh -c '
+    for d in /app-dist/*/*/; do echo "$(find "$d" -type f | wc -l) files  $d"; done
+    find /app-dist -maxdepth 4 -path "*tabby-core*" | sort | head -12'
 # The test settings live outside the package that goes into the image.
 docker run --rm -w /app \
     -v "$BACKEND/pytest.ini:/app/pytest.ini:ro" \
@@ -126,3 +129,11 @@ fi
 
 say "checking the web app and /mcp through an MCP client"
 python3 "$HERE/mcp_calls.py" --url "http://127.0.0.1:$PORT/mcp" --ids "$IDS" --bundled "$BUNDLED_TABBY"
+
+say "how the sshd target saw the logins"
+docker logs "$SSHD" 2>&1 | grep -E '^Accepted (password|publickey)' | awk '{print $2}' | sort | uniq -c
+KEY_LOGINS="$(docker logs "$SSHD" 2>&1 | grep -c '^Accepted publickey' || true)"
+if [ "$KEY_LOGINS" -lt 2 ]; then
+    echo "expected key-host and auto-host to log in with their keys"
+    exit 1
+fi
