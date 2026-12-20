@@ -669,6 +669,7 @@ def test_missing_binary_is_reported():
 def test_timeout_kills_and_reports():
     server = _entry(profiles_mod.auth_spec({"auth": "agent", "user": "a", "host": "h", "port": 22}, []))
     proc = mock.Mock()
+    proc.pid = 4242  # os.killpg (Linux) needs a real pid
     proc.communicate.side_effect = [sshop_timeout(), (b"", b"")]
     with override_settings(MCP_CONNECT_MODE="direct"):
         with mock.patch.object(sshops.subprocess, "Popen", return_value=proc):
