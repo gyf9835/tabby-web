@@ -10,6 +10,28 @@
 
 This is the Tabby terminal, served as a web app. It also provides the config sync service for the Tabby app.
 
+# 🍴 Fork note: MCP Server（本 fork 新增功能）
+
+本 fork 在上游 tabby-web 之上新增了 **MCP (Model Context Protocol) 服务器**：任何 MCP 客户端（ZCode / Claude / mcpjungle 等）都可以把 tabby-web 当作 SSH 工具的 MCP 上游，直接使用其中已同步的 Tabby SSH 配置。
+
+> 代码在分支 [`feature/mcp-server-tabby-1.0.189`](https://github.com/gyf9835/tabby-web/tree/feature/mcp-server-tabby-1.0.189)，`master` 尚未合并。
+> 镜像由 GitHub Actions 构建并通过冒烟测试后发布到 `ghcr.io/gyf9835/tabby-web:mcp`；
+> 部署步骤见该分支的 [deploy/README.md](https://github.com/gyf9835/tabby-web/blob/feature/mcp-server-tabby-1.0.189/deploy/README.md)。
+
+- **`/mcp` 端点**：Streamable HTTP（JSON-RPC），实现 `initialize` / `tools/list` / `tools/call`，无状态、纯 JSON 响应，零额外协议依赖
+- **工具集**：`list_servers` / `ssh_exec` / `sftp_read` / `sftp_write`，对象是已同步的 Tabby SSH 配置（按 Tabby 真实的数据结构解析：`profile.options`、分组 id、分组默认值、带类型的 vault secret）
+- **凭据**：Tabby 只在开启「加密配置」时才同步 SSH 密码和私钥，因此必须设置 `MCP_VAULT_PASSWORD`（保险库密码）；服务端在进程内按 Tabby vault 算法（PBKDF2-SHA512 ×100k + AES-256-CBC）解密。没有它只能列出服务器，无法登录
+- **连接方式**：tabby-web 自己是 SSH 客户端（OpenSSH，密码用 sshpass、私钥落临时文件），经 tabby-connection-gateway 的 WebSocket 中继到目标服务器。SSH 握手与流量端到端加密，网关只是中继；但 tabby-web 进程内持有凭据明文，并且不校验目标服务器的主机密钥
+- **按客户端分组授权**：`McpClient`（token + `allowed_groups`），不同 agent 只能看到、操作各自分组内的服务器；Tabby 的 `config_sync_token` 拥有全部权限
+- **管理方式**：CLI（`/manage.sh create_mcp_client <name> --groups "home,vps"`）+ Django admin
+- **自动同步**：任意设备通过 Tabby 同步新增或修改的服务器后，下一次工具调用即生效，无需重启
+- **可选**：本地用户名/密码登录（含失败锁定），默认关闭，`LOCAL_AUTH_ENABLED=true` 开启
+
+已知限制：`sftp_read` / `sftp_write` 是通过 SSH 执行 `cat`（没有列目录、改权限）；不支持跳板机（jumpHost）和需要交互的两步验证；一个 `McpClient` token 对应实例里的第一个用户（单用户假设）。
+
+> ⚠️ 这是 fork 私有增强，不属于上游 Eugeny/tabby-web 的功能。
+
+
 # How it works
 
 Tabby Web serves the [Tabby Terminal](https://github.com/Eugeny/tabby) as a web application while managing multiple config files, authentication, and providing TCP connections via a [separate gateway service](https://github.com/Eugeny/tabby-connection-gateway).
