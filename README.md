@@ -20,14 +20,15 @@ This is the Tabby terminal, served as a web app. It also provides the config syn
 
 - **`/mcp` 端点**：Streamable HTTP（JSON-RPC），实现 `initialize` / `tools/list` / `tools/call`，无状态、纯 JSON 响应，零额外协议依赖
 - **工具集**：`list_servers` / `ssh_exec` / `sftp_read` / `sftp_write`，对象是已同步的 Tabby SSH 配置（按 Tabby 真实的数据结构解析：`profile.options`、分组 id、分组默认值、带类型的 vault secret）
-- **凭据**：Tabby 只在开启「加密配置」时才同步 SSH 密码和私钥，因此必须设置 `MCP_VAULT_PASSWORD`（保险库密码）；服务端在进程内按 Tabby vault 算法（PBKDF2-SHA512 ×100k + AES-256-CBC）解密。没有它只能列出服务器，无法登录
+- **凭据**：Tabby 只在开启「加密配置」时才同步 SSH 密码和私钥。每个 MCP token 自带一份其所属用户的保险库密码密文（`HKDF-SHA256(token + pepper)` 作密钥的 AES-256-GCM，pepper 存在数据库里），服务端用它按 Tabby vault 算法（PBKDF2-SHA512 ×100k + AES-256-CBC）解密；服务器上没有全局的保险库密码
 - **连接方式**：tabby-web 自己是 SSH 客户端（OpenSSH，密码用 sshpass、私钥落临时文件），经 tabby-connection-gateway 的 WebSocket 中继到目标服务器。SSH 握手与流量端到端加密，网关只是中继；但 tabby-web 进程内持有凭据明文，并且不校验目标服务器的主机密钥
-- **按客户端分组授权**：`McpClient`（token + `allowed_groups`），不同 agent 只能看到、操作各自分组内的服务器；Tabby 的 `config_sync_token` 拥有全部权限
-- **管理方式**：CLI（`/manage.sh create_mcp_client <name> --groups "home,vps"`）+ Django admin
+- **按客户端分组授权**：`McpClient`（token + `allowed_groups`），每个 token 绑定一个用户，不同 agent 只能看到、操作各自分组内的服务器。服务端只保存 token 的 SHA-256 哈希，token 只在创建时显示一次；Tabby 的 `config_sync_token` **不能**访问 `/mcp`
+- **管理方式**：CLI（`/manage.sh create_mcp_client <name> --groups "home,vps"`，另有 `list_mcp_clients`、`delete_mcp_client`，以及 Tabby 里改了保险库密码后的 `--reencrypt` 和换 token 的 `--rotate`）+ Django admin（不显示 token）
+- **输出控制**：`ssh_exec` / `sftp_read` 默认最多返回 30 KB（`max_bytes` 最高 256 KB），被截断时结果里带 `truncated` 和原始大小；超大输出只计数、不占内存
 - **自动同步**：任意设备通过 Tabby 同步新增或修改的服务器后，下一次工具调用即生效，无需重启
 - **可选**：本地用户名/密码登录（含失败锁定），默认关闭，`LOCAL_AUTH_ENABLED=true` 开启
 
-已知限制：`sftp_read` / `sftp_write` 是通过 SSH 执行 `cat`（没有列目录、改权限）；不支持跳板机（jumpHost）和需要交互的两步验证；一个 `McpClient` token 对应实例里的第一个用户（单用户假设）。
+已知限制：`sftp_read` / `sftp_write` 是通过 SSH 执行 `cat`（没有列目录、改权限）；不支持跳板机（jumpHost）和需要交互的两步验证。
 
 > ⚠️ 这是 fork 私有增强，不属于上游 Eugeny/tabby-web 的功能。
 
