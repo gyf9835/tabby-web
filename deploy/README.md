@@ -111,8 +111,16 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:9090/mcp \
 
 ## 3. 全新安装
 
-同一套文件：写好 `.env`（`TABBY_DATA_VOLUME` 留默认值，compose 会创建空卷），`docker compose up -d`，
-然后 `docker compose exec tabby /manage.sh createsuperuser` 建 Django 超级用户。
+同一套文件：写好 `.env`，先建数据卷（compose 文件把它声明为 external，是为了复用已有的卷），再启动：
+
+```sh
+docker volume create tabby-web_tabby_data
+docker compose up -d
+docker compose exec tabby /manage.sh createsuperuser     # Django 超级用户
+```
+
+在 Tabby 桌面端的设置 → Vault 里设置保险库密码并开启配置加密（`.env` 的 `MCP_VAULT_PASSWORD` 必须与它一致），
+否则 SSH 密码和私钥不会同步过来。
 
 ## 4. 创建 MCP 客户端凭据
 
