@@ -64,7 +64,7 @@ docker run --rm -w /app \
     -v "$BACKEND/dev_test_settings.py:/app/dev_test_settings.py:ro" \
     "$IMAGE" sh -c '
         /venv/*/bin/pip install -q "pytest<8" "pytest-django<4.9" &&
-        /venv/*/bin/python -m pytest -q tabby/app/mcp_server tabby/app/test_local_auth.py'
+        /venv/*/bin/python -m pytest -q tabby/app/mcp_server tabby/app/test_local_auth.py tabby/app/test_add_version.py'
 
 say "starting an sshd target, the connection gateway and tabby-web"
 ssh-keygen -q -t ed25519 -N "" -C smoke-key-1 -f "$KEY_DIR/key1"

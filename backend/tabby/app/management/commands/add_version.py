@@ -71,5 +71,12 @@ class Command(BaseCommand):
 
             if fs.exists(target):
                 fs.rm(target, recursive=True)
-            fs.mkdir(target)
-            fs.put(str(tempdir), target, recursive=True)
+            # Copy entry by entry. fs.put() of a whole directory means "into
+            # the directory" on newer fsspec (which gcsfs pulls into the
+            # image), which nests everything under a tmp* directory.
+            for source in sorted(tempdir.rglob("*")):
+                destination = f"{target}/{source.relative_to(tempdir).as_posix()}"
+                if source.is_dir():
+                    fs.makedirs(destination, exist_ok=True)
+                else:
+                    fs.put_file(str(source), destination)
