@@ -20,7 +20,7 @@ interface AuthConfig {
 }
 
 // Map icon names from backend to FontAwesome icons
-const iconMap: Record<string, IconDefinition> = {
+const iconMap: Partial<Record<string, IconDefinition>> = {
   github: faGithub,
   gitlab: faGitlab,
   google: faGoogle,
@@ -40,7 +40,7 @@ export class LoginComponent {
   loggedIn: any
   ready = false
 
-  providers: Array<Provider & { faIcon: IconDefinition }> = []
+  providers: (Provider & { faIcon: IconDefinition })[] = []
   localAuthEnabled = false
   registrationEnabled = false
 
@@ -64,10 +64,10 @@ export class LoginComponent {
     // Fetch available providers from backend
     try {
       const config = await this.http.get<AuthConfig>('/api/1/auth/providers').toPromise()
-      this.providers = (config?.providers || [])
+      this.providers = (config?.providers ?? [])
         // The password form is rendered separately below.
         .filter(p => p.id !== 'local')
-        .map(p => ({ ...p, faIcon: iconMap[p.icon] || faKey }))
+        .map(p => ({ ...p, faIcon: iconMap[p.icon] ?? faKey }))
       this.localAuthEnabled = !!config?.local_auth?.enabled
       this.registrationEnabled = !!config?.local_auth?.registration_enabled
     } catch {
