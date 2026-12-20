@@ -1,5 +1,8 @@
 """Consecutive-failure lockout for local (username/password) logins."""
 
+# The production image runs Python 3.7, where `tuple[...]` is not usable at runtime
+from __future__ import annotations
+
 from datetime import timedelta
 
 from django.conf import settings
