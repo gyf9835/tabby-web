@@ -3,7 +3,6 @@ import logging
 import requests
 import os
 import shutil
-import subprocess
 import tarfile
 import tempfile
 from django.core.management.base import BaseCommand

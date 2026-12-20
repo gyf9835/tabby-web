@@ -13,10 +13,11 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tabby.settings")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 django.setup()
 
-from django.contrib.auth import get_user_model
-from tabby.app.mcp_server.models import McpClient
-from tabby.app.mcp_server.tests import ID_KEY, K1, store, vault_yaml
-from tabby.app.models import Config
+# Django has to be set up before any model can be imported
+from django.contrib.auth import get_user_model  # noqa: E402
+from tabby.app.mcp_server.models import McpClient  # noqa: E402
+from tabby.app.mcp_server.tests import ID_KEY, K1, store, vault_yaml  # noqa: E402
+from tabby.app.models import Config  # noqa: E402
 
 VAULT_PASSWORD = "dev-vault-pass"
 PRIVKEY = open(

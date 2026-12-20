@@ -25,12 +25,14 @@ jobs:
       working-directory: frontend
       run: yarn lint
 
-    - name: Install backend deps
-      working-directory: backend
-      run: |
-        pip3 install poetry
-        poetry install
+    - name: Installing Python
+      uses: actions/setup-python@v5
+      with:
+        # flake8 3.9 (the pinned version) predates the runner's default Python
+        python-version: "3.10"
 
     - name: Lint backend
       working-directory: backend
-      run: poetry run flake8 .
+      run: |
+        pip3 install "flake8==3.9.2"
+        python3 -m flake8 .
