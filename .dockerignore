@@ -1,5 +1,14 @@
-backend/__pycache__
+**/__pycache__
 backend/public
+backend/app-dist
+backend/devsandbox
 frontend/build
 frontend/build-server
 frontend/node_modules
+.venv
+.env
+**/.env
+*.sqlite
+*.sqlite-journal
+dev_test_ssh_key
+dev_test_ssh_key.pub

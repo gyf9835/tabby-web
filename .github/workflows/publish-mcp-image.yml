@@ -1,0 +1,116 @@
+name: Publish MCP image
+
+# Builds this fork's tabby-web image (upstream tabby-web plus the MCP server)
+# and pushes it to ghcr.io/<owner>/<repo> under a commit tag, smoke-tests that
+# exact image on Linux against a real sshd and the connection gateway, and only
+# then moves the `mcp` tag (and a branch tag) to it.
+
+on:
+    push:
+        branches: [feature/mcp-server-tabby-1.0.189, feature/mcp-server, master]
+        paths:
+            - "backend/**"
+            - "frontend/**"
+            - "Dockerfile"
+            - ".dockerignore"
+            - ".github/workflows/publish-mcp-image.yml"
+            - ".github/smoke/**"
+    workflow_dispatch:
+        inputs:
+            bundled_tabby:
+                description: Tabby web client version bundled into the image
+                required: false
+                default: "1.0.189-nightly.2"
+
+concurrency:
+    group: publish-mcp-image-${{ github.ref }}
+    cancel-in-progress: true
+
+permissions:
+    contents: read
+
+env:
+    IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        timeout-minutes: 90
+        permissions:
+            contents: read
+            packages: write
+        outputs:
+            bundled_tabby: ${{ steps.version.outputs.bundled_tabby }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Resolve the bundled web client version
+              id: version
+              run: echo "bundled_tabby=${{ inputs.bundled_tabby || '1.0.189-nightly.2' }}" >> "$GITHUB_OUTPUT"
+
+            - uses: docker/setup-buildx-action@v3
+
+            - uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Build and push the image under its commit tag
+              uses: docker/build-push-action@v6
+              with:
+                  context: .
+                  platforms: linux/amd64
+                  push: true
+                  tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+                  build-args: |
+                      EXTRA_DEPS=gcsfs
+                      BUNDLED_TABBY=${{ steps.version.outputs.bundled_tabby }}
+                  cache-from: type=gha,scope=mcp
+                  cache-to: type=gha,scope=mcp
+
+    smoke:
+        needs: build
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        permissions:
+            contents: read
+            packages: read
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Smoke test the published image
+              env:
+                  IMAGE: ${{ env.IMAGE }}:sha-${{ github.sha }}
+                  BUNDLED_TABBY: ${{ needs.build.outputs.bundled_tabby }}
+              run: bash .github/smoke/run.sh
+
+    promote:
+        needs: [build, smoke]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            packages: write
+        steps:
+            - uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Point the mcp and branch tags at the tested image
+              run: |
+                  TESTED="$IMAGE:sha-$GITHUB_SHA"
+                  BRANCH_TAG="$(printf '%s' "$GITHUB_REF_NAME" | tr '/A-Z' '-a-z')"
+                  docker pull "$TESTED"
+                  docker tag "$TESTED" "$IMAGE:mcp"
+                  docker tag "$TESTED" "$IMAGE:$BRANCH_TAG"
+                  docker push "$IMAGE:mcp"
+                  docker push "$IMAGE:$BRANCH_TAG"
+                  echo "Published $IMAGE:mcp and $IMAGE:$BRANCH_TAG" >> "$GITHUB_STEP_SUMMARY"

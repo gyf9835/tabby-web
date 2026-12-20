@@ -35,13 +35,16 @@ RUN pip install -U setuptools cryptography==37.0.4 poetry==1.1.7
 COPY backend/pyproject.toml backend/poetry.lock ./
 RUN poetry config virtualenvs.path /venv
 RUN poetry install --no-dev --no-ansi --no-interaction
-RUN poetry run pip install -U setuptools psycopg2-binary python-jose[cryptography] $EXTRA_DEPS
+# PyYAML parses the synced Tabby config (MCP server)
+RUN poetry run pip install -U setuptools psycopg2-binary python-jose[cryptography] PyYAML==6.0.1 $EXTRA_DEPS
 
 COPY backend/manage.py backend/gunicorn.conf.py ./
 COPY backend/tabby tabby
 COPY --from=frontend /app/build /frontend
 
-ARG BUNDLED_TABBY=1.0.187-nightly.1
+# Tabby web client bundled into the image. 1.0.189 predates tabby-ssh's move to
+# russh (a Rust module with no browser build), so it still works in the browser.
+ARG BUNDLED_TABBY=1.0.189-nightly.2
 
 RUN FRONTEND_BUILD_DIR=/frontend /venv/*/bin/python ./manage.py collectstatic --noinput
 RUN APP_DIST_STORAGE=file:///app-dist /venv/*/bin/python ./manage.py add_version ${BUNDLED_TABBY}
@@ -62,7 +65,8 @@ RUN wget https://github.com/jwilder/dockerize/releases/download/$DOCKERIZE_VERSI
     && tar -C /usr/local/bin -xzvf dockerize-linux-$DOCKERIZE_ARCH-$DOCKERIZE_VERSION.tar.gz \
     && rm dockerize-linux-$DOCKERIZE_ARCH-$DOCKERIZE_VERSION.tar.gz
 
-RUN apk add mariadb-connector-c gcc
+# openssh-client + sshpass: the MCP server's SSH tools
+RUN apk add mariadb-connector-c gcc openssh-client sshpass
 
 COPY --from=build-backend /app /app
 COPY --from=build-backend /app-dist /app-dist

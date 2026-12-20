@@ -1,35 +1,59 @@
+# Self-hosted deployment of this fork: tabby-web (with the MCP server) plus the
+# connection gateway it connects through.
+#
+#   cp .env.example .env && chmod 600 .env   # fill in the secrets
+#   docker compose pull && docker compose up -d
+#
+# All secrets come from the .env file next to this one; nothing sensitive
+# belongs in this file.
+
+name: tabby-web
+
 services:
     tabby:
-        image: tabby-web-mcp:latest
-        build: .
+        image: ${TABBY_WEB_IMAGE:-ghcr.io/gyf9835/tabby-web:mcp}
         restart: always
+        depends_on:
+            - tabby-connection-gateway
         ports:
-            - 9090:80
+            - "${TABBY_BIND:-0.0.0.0}:${TABBY_PORT:-9090}:80"
         environment:
-            - DATABASE_URL=sqlite:////data/tabby.sqlite
-            - PORT=80
-            - DEBUG=True
-            # --- tabby MCP server ---
-            - MCP_VAULT_PASSWORD=${MCP_VAULT_PASSWORD:-}
-            - MCP_GATEWAY_URL=ws://tabby-connection-gateway:9000
-            - MCP_GATEWAY_TOKEN=change-me
-            - MCP_CONNECT_MODE=gateway
-            - MCP_CACHE_TTL=120
+            DATABASE_URL: ${DATABASE_URL:-sqlite:////data/tabby.sqlite}
+            PORT: "80"
+            DEBUG: ${DEBUG:-False}
+            DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in .env}
+            APP_DIST_STORAGE: file:///app-dist
+            NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+            # --- MCP server (this fork) ---
+            MCP_VAULT_PASSWORD: ${MCP_VAULT_PASSWORD:-}
+            MCP_CONNECT_MODE: ${MCP_CONNECT_MODE:-gateway}
+            MCP_GATEWAY_URL: ws://tabby-connection-gateway:9000
+            MCP_GATEWAY_TOKEN: ${GATEWAY_TOKEN:?set GATEWAY_TOKEN in .env}
+            MCP_CACHE_TTL: ${MCP_CACHE_TTL:-120}
+            # --- local username/password login (this fork, off by default) ---
+            LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-false}
+            LOCAL_AUTH_REGISTRATION_ENABLED: ${LOCAL_AUTH_REGISTRATION_ENABLED:-false}
+            LOCAL_AUTH_LOCKOUT_THRESHOLD: ${LOCAL_AUTH_LOCKOUT_THRESHOLD:-3}
+            LOCAL_AUTH_LOCKOUT_MINUTES: ${LOCAL_AUTH_LOCKOUT_MINUTES:-60}
         volumes:
             - tabby_data:/data
 
     tabby-connection-gateway:
-        image: ghcr.io/eugeny/tabby-connection-gateway:master
+        image: ${GATEWAY_IMAGE:-ghcr.io/eugeny/tabby-connection-gateway:master}
+        # Upstream image, unmodified: a WebSocket -> TCP byte relay. The SSH
+        # handshake passes through it encrypted; it only checks the token.
         command: --token-auth --host 0.0.0.0
         restart: always
         environment:
-            - TABBY_AUTH_TOKEN=change-me
+            TABBY_AUTH_TOKEN: ${GATEWAY_TOKEN:?set GATEWAY_TOKEN in .env}
         ports:
-            # LAN-only for now; public wss://tabby-gateway.hz.gyf.name can be
-            # routed to this port later once the nginx 502 is fixed
-            - 127.0.0.1:9091:9000
+            # Reachable by tabby-web inside the compose network, and published
+            # here for browser clients (put it behind a wss:// reverse proxy).
+            - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_PORT:-9091}:9000"
 
 volumes:
     tabby_data:
+        # The existing data volume (tabby.sqlite lives in it). Adjust the name
+        # if your instance was set up under a different compose project.
         external: true
-        name: tabby-web_tabby_data
+        name: ${TABBY_DATA_VOLUME:-tabby-web_tabby_data}
