@@ -35,8 +35,9 @@ RUN pip install -U setuptools cryptography==37.0.4 poetry==1.1.7
 COPY backend/pyproject.toml backend/poetry.lock ./
 RUN poetry config virtualenvs.path /venv
 RUN poetry install --no-dev --no-ansi --no-interaction
-# PyYAML parses the synced Tabby config (MCP server)
-RUN poetry run pip install -U setuptools psycopg2-binary python-jose[cryptography] PyYAML==6.0.1 $EXTRA_DEPS
+# PyYAML parses the synced Tabby config (MCP server); bcrypt is what
+# cryptography 37 needs to read passphrase-protected OpenSSH keys
+RUN poetry run pip install -U setuptools psycopg2-binary python-jose[cryptography] PyYAML==6.0.1 bcrypt==4.0.1 $EXTRA_DEPS
 
 COPY backend/manage.py backend/gunicorn.conf.py ./
 COPY backend/tabby tabby

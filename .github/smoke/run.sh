@@ -49,9 +49,10 @@ trap cleanup EXIT
 say "SSH toolchain and Python modules in $IMAGE"
 docker run --rm "$IMAGE" sh -c '
     command -v ssh && command -v sshpass &&
-    /venv/*/bin/python -c "import yaml, cryptography, websockets; print(\"python deps ok\")"'
+    /venv/*/bin/python -c "import yaml, cryptography, websockets, bcrypt; print(\"python deps ok\")"'
 
-say "unit tests on the image's own Python ($(docker run --rm "$IMAGE" /venv/*/bin/python -V))"
+PY_VERSION="$(docker run --rm "$IMAGE" sh -c '/venv/*/bin/python -V' 2>&1)"
+say "unit tests on the image's own Python ($PY_VERSION)"
 # The test settings live outside the package that goes into the image.
 docker run --rm -w /app \
     -v "$BACKEND/pytest.ini:/app/pytest.ini:ro" \
