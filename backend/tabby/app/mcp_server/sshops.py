@@ -89,13 +89,19 @@ def _lf(text: str) -> str:
 
 def _unlock_key(text: str, passphrase) -> str:
     """Strip a private key's passphrase in-process (no ssh-keygen, nothing in
-    argv). Returns the key as an unencrypted PKCS#8 PEM."""
+    argv). Returns the key as an unencrypted OpenSSH-format PEM: the PKCS#8
+    encoding cryptography writes otherwise is refused by ssh ("invalid format"),
+    and the failure is silent when a password can be tried next."""
     from cryptography.hazmat.primitives import serialization
 
-    key = serialization.load_ssh_private_key(_lf(text).encode("utf-8"), password=passphrase.encode("utf-8"))
+    data = _lf(text).encode("utf-8")
+    password = passphrase.encode("utf-8")
+    # OpenSSH's own format, or an older PEM key (PKCS#8 / OpenSSL's traditional encoding)
+    load = serialization.load_ssh_private_key if b"BEGIN OPENSSH PRIVATE KEY" in data else serialization.load_pem_private_key
+    key = load(data, password=password)
     return key.private_bytes(
         serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
+        serialization.PrivateFormat.OpenSSH,
         serialization.NoEncryption(),
     ).decode("ascii")
 

@@ -11,6 +11,8 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 from unittest import mock
 
 import pytest
@@ -558,7 +560,7 @@ def test_argv_encrypted_key_is_unlocked():
     assert "ENCRYPTED" not in body and body != KEY2_PEM
     assert KEY2_PASSPHRASE not in " ".join(args)
     # the unlocked key must be loadable without a passphrase
-    serialization.load_pem_private_key(body.encode(), password=None)
+    serialization.load_ssh_private_key(body.encode(), password=None)
 
 
 def test_argv_crlf_keys_are_normalized():
@@ -575,7 +577,7 @@ def test_argv_crlf_keys_are_normalized():
     )
     (body,) = keys.values()
     assert "\r" not in body
-    serialization.load_pem_private_key(body.encode(), password=None)
+    serialization.load_ssh_private_key(body.encode(), password=None)
 
 
 def test_argv_key_without_final_newline():
@@ -592,8 +594,49 @@ def test_argv_key_without_final_newline():
         profiles_mod.auth_spec({"auth": "publicKey", "user": "o", "host": "h", "port": 22, "privateKeys": [K2]}, stripped)
     )
     (body,) = keys.values()
-    assert body.endswith("-----END PRIVATE KEY-----\n")
-    serialization.load_pem_private_key(body.encode(), password=None)
+    assert body.endswith("-----END OPENSSH PRIVATE KEY-----\n")
+    serialization.load_ssh_private_key(body.encode(), password=None)
+
+
+def test_keys_handed_to_openssh_load():
+    """What ssh itself accepts is the only thing that counts: the PKCS#8 PEM
+    that cryptography writes by default is refused with "invalid format"."""
+    ssh_keygen = shutil.which("ssh-keygen")
+    if not ssh_keygen:
+        pytest.skip("ssh-keygen is not installed")
+    for source, passphrase in ((KEY1_PEM, None), (KEY2_PEM, KEY2_PASSPHRASE)):
+        files = []
+        text = sshops._unlock_key(source, passphrase) if passphrase else source
+        path = sshops._write_keyfile(text, files)
+        try:
+            out = subprocess.run([ssh_keygen, "-y", "-f", path], capture_output=True, text=True)
+        finally:
+            sshops._remove_files(files)
+        assert out.returncode == 0, out.stderr
+        key = serialization.load_ssh_private_key(source.encode(), password=passphrase.encode() if passphrase else None)
+        expected = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+        assert out.stdout.split()[:2] == expected.decode().split()[:2]
+
+
+def test_unlock_older_pem_key():
+    """Keys that predate OpenSSH's own format are PEM (PKCS#8 or OpenSSL's
+    traditional encoding)."""
+    key = ed25519.Ed25519PrivateKey.generate()
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(b"pw"),
+    ).decode()
+    assert "BEGIN OPENSSH PRIVATE KEY" not in pem
+
+    body = sshops._unlock_key(pem, "pw")
+    assert body.startswith("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    restored = serialization.load_ssh_private_key(body.encode(), password=None)
+    assert restored.public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+    ) == key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    with pytest.raises(ValueError):
+        sshops._unlock_key(pem, "not-the-passphrase")
 
 
 def test_argv_auto_key_and_password():
