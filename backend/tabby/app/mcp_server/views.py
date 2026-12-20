@@ -68,74 +68,84 @@ def _user_for_client(user, client):
     return User.objects.filter(is_active=True).order_by("id").first()
 
 
-def _check_group(user, client, profile):
+def _ensure_allowed(client, server: dict):
+    """A group-restricted client may only act on servers in those groups
+    (a server in a subgroup counts as being in the parent group too)."""
     if client is None or client.allowed_groups is None:
         return
-    group = profile.get("group") or ""
-    if group not in client.allowed_groups:
+    if not profiles_mod.group_allowed(server, profiles_mod.normalize_allowed(client.allowed_groups)):
+        where = server["group_path"] or "no group"
         raise RpcError(
-            f"server '{profile.get('name')}' (group '{group or '(none)'}) is not "
-            "in this client's allowed groups"
+            f"server '{server['name']}' ({where}) is not in this client's allowed groups"
         )
 
 
+_SERVER_HINT = "server name, id, or 'group/name' from list_servers"
+
+_TOOLS = [
+    {
+        "name": "list_servers",
+        "description": (
+            "List the SSH servers this client may use, as synced from the Tabby "
+            "config server, with their Tabby group path, icon and color. "
+            "Auth info is summarized (never the credentials themselves)."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "ssh_exec",
+        "description": (
+            "Run a shell command on one of the Tabby-managed SSH servers and "
+            "return stdout/stderr/exit code. Connections are made from the "
+            "tabby-connection-gateway host."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": _SERVER_HINT},
+                "command": {"type": "string", "description": "shell command to run"},
+                "timeout_s": {"type": "integer", "description": "timeout in seconds (default 30, max 240)"},
+            },
+            "required": ["server", "command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sftp_read",
+        "description": "Read a file from a Tabby-managed SSH server over SSH (text, or base64 if binary; max 4 MB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": _SERVER_HINT},
+                "path": {"type": "string"},
+            },
+            "required": ["server", "path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sftp_write",
+        "description": (
+            "Write a file on a Tabby-managed SSH server over SSH (max 4 MB). Send "
+            "text as content_text or binary as content_base64."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": _SERVER_HINT},
+                "path": {"type": "string"},
+                "content_text": {"type": "string"},
+                "content_base64": {"type": "string"},
+            },
+            "required": ["server", "path"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
 def _tools_definition():
-    return [
-        {
-            "name": "list_servers",
-            "description": (
-                "List SSH servers managed via Tabby (synced from the Tabby "
-                "config server), grouped by Tabby profile group."
-            ),
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-        },
-        {
-            "name": "ssh_exec",
-            "description": (
-                "Run a shell command on one of the Tabby-managed SSH servers "
-                "and return stdout/stderr/exit code. Connections go through "
-                "the Tabby connection gateway relay (direct fallback supported)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "server": {"type": "string", "description": "server name (or id) from list_servers"},
-                    "command": {"type": "string", "description": "shell command to run"},
-                    "timeout_s": {"type": "integer", "description": "timeout in seconds (default 30, max 240)"},
-                },
-                "required": ["server", "command"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "sftp_read",
-            "description": "Read a file from a Tabby-managed SSH server (text, or base64 if binary; max 4 MB).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "server": {"type": "string"},
-                    "path": {"type": "string"},
-                },
-                "required": ["server", "path"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": "sftp_write",
-            "description": "Write a file on a Tabby-managed SSH server (max 4 MB). Send text as content_text or binary as content_base64.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "server": {"type": "string"},
-                    "path": {"type": "string"},
-                    "content_text": {"type": "string"},
-                    "content_base64": {"type": "string"},
-                },
-                "required": ["server", "path"],
-                "additionalProperties": False,
-            },
-        },
-    ]
+    return _TOOLS
 
 
 def _tool_result(text: str, is_error: bool = False) -> dict:
@@ -146,33 +156,28 @@ def _tool_result(text: str, is_error: bool = False) -> dict:
 
 
 def _call_tool(user, client, name: str, args: dict) -> dict:
-    if name == "list_servers":
-        try:
-            return _tool_result(
-                json.dumps(sshops.list_servers(user, client.allowed_groups if client else None), ensure_ascii=False)
-            )
-        except profiles_mod.WorkspaceError as e:
-            return _tool_result(str(e), is_error=True)
-
     try:
         ws = profiles_mod.load_workspace(user)
     except profiles_mod.WorkspaceError as e:
         return _tool_result(str(e), is_error=True)
 
+    if name == "list_servers":
+        return _tool_result(
+            json.dumps(sshops.list_servers(ws, client.allowed_groups if client else None), ensure_ascii=False)
+        )
+
     if name not in ("ssh_exec", "sftp_read", "sftp_write"):
         return _tool_result(f"unknown tool: {name}", is_error=True)
 
     try:
-        profile = profiles_mod.resolve_profile(user, str(args.get("server", "")))
+        server = profiles_mod.resolve_server(ws, str(args.get("server", "")))
     except profiles_mod.WorkspaceError as e:
         return _tool_result(str(e), is_error=True)
 
     try:
-        _check_group(user, client, profile)
+        _ensure_allowed(client, server)
     except RpcError as e:
         return _tool_result(str(e), is_error=True)
-
-    auth = profiles_mod.profile_auth(user, profile)
 
     if name == "ssh_exec":
         command = str(args.get("command", ""))
@@ -181,14 +186,14 @@ def _call_tool(user, client, name: str, args: dict) -> dict:
         timeout_s = int(args.get("timeout_s") or 30)
         timeout_s = max(1, min(timeout_s, MAX_TIMEOUT_S))
         try:
-            result = sshops.ssh_exec(user, profile, auth, command, timeout_s)
+            result = sshops.ssh_exec(server, command, timeout_s)
         except sshops.SshError as e:
             return _tool_result(f"ssh_exec failed: {e}", is_error=True)
         return _tool_result(json.dumps(result, ensure_ascii=False))
 
     if name == "sftp_read":
         try:
-            result = sshops.ssh_read_file(user, profile, auth, str(args.get("path", "")))
+            result = sshops.ssh_read_file(server, str(args.get("path", "")))
         except sshops.SshError as e:
             return _tool_result(f"sftp_read failed: {e}", is_error=True)
         return _tool_result(json.dumps(result, ensure_ascii=False))
@@ -203,7 +208,7 @@ def _call_tool(user, client, name: str, args: dict) -> dict:
     else:
         data = str(args.get("content_text", "")).encode("utf-8")
     try:
-        result = sshops.ssh_write_file(user, profile, auth, path, data)
+        result = sshops.ssh_write_file(server, path, data)
     except sshops.SshError as e:
         return _tool_result(f"sftp_write failed: {e}", is_error=True)
     return _tool_result(json.dumps(result, ensure_ascii=False))
