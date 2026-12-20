@@ -108,6 +108,8 @@ if ! curl -fsS -o /dev/null "http://127.0.0.1:$PORT/api/1/versions"; then
 fi
 
 say "seeding a Tabby-format encrypted config"
+# The config builder (store(), vault_yaml()) lives with the tests, which import pytest
+docker exec "$TABBY" sh -c '/venv/*/bin/pip install -q "pytest<8"' >/dev/null
 # (manage.py shell would also read a script from stdin, but not on every
 # platform; feeding the interpreter directly has no such condition.)
 SEED_OUTPUT="$(docker exec -i \
