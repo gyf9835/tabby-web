@@ -2,8 +2,11 @@
 
 Mirrors tabby-core/src/services/vault.service.ts:
   key  = PBKDF2-SHA512(passphrase, keySalt, 100000 iterations, 32 bytes)
-  data = AES-256-CBC decrypt(base64(contents), key, base64(iv))  -> JSON
+  data = AES-256-CBC decrypt(base64(contents), key, hex(iv))  -> JSON
   decrypted JSON = {"config": {...}, "secrets": [{type, key, value}, ...]}
+
+Tabby writes keySalt and iv as hex strings (toString('hex')), and only contents
+as base64; decryptVault reads them back with Buffer.from(..., 'hex').
 """
 
 import base64
@@ -24,10 +27,17 @@ def derive_key(passphrase: bytes, salt: bytes) -> bytes:
     )
 
 
+def _unhex(value) -> bytes:
+    try:
+        return bytes.fromhex(value)
+    except (TypeError, ValueError):
+        raise ValueError("vault keySalt and iv must be hex")
+
+
 def decrypt_stored_vault(stored: dict, passphrase: str) -> dict:
-    """stored = {"version": 1, "contents": b64, "keySalt": b64, "iv": b64}"""
-    key = derive_key(passphrase.encode("utf-8"), base64.b64decode(stored["keySalt"]))
-    iv = base64.b64decode(stored["iv"])
+    """stored = {"version": 1, "contents": b64, "keySalt": hex, "iv": hex}"""
+    key = derive_key(passphrase.encode("utf-8"), _unhex(stored["keySalt"]))
+    iv = _unhex(stored["iv"])
     ciphertext = base64.b64decode(stored["contents"])
 
     decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()

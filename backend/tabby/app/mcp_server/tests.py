@@ -175,8 +175,8 @@ def vault_yaml(conf: dict = None, password: str = VAULT_PASSWORD) -> str:
     stored = {
         "version": 1,
         "contents": base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode(),
-        "keySalt": base64.b64encode(salt).decode(),
-        "iv": base64.b64encode(iv).decode(),
+        "keySalt": salt.hex(),
+        "iv": iv.hex(),
     }
     return yaml.dump({"vault": stored, "encrypted": True, "configSync": {"configID": 1}}, allow_unicode=True)
 
@@ -230,6 +230,22 @@ def test_vault_wrong_password_raises():
 def test_is_encrypted_config():
     assert vault_mod.is_encrypted_config(yaml.safe_load(vault_yaml()))
     assert not vault_mod.is_encrypted_config(store())
+
+
+def test_vault_matches_tabbys_hex_encoding():
+    """Tabby writes keySalt and iv as hex: the fixture has to use that, or the
+    tests would pass on a decode the desktop app never produces."""
+    stored = yaml.safe_load(vault_yaml())["vault"]
+    assert len(bytes.fromhex(stored["keySalt"])) == 8
+    assert len(bytes.fromhex(stored["iv"])) == 16
+    assert len(base64.b64decode(stored["contents"])) % 16 == 0
+
+
+def test_vault_rejects_a_base64_salt_like_tabbys_field_format():
+    stored = dict(yaml.safe_load(vault_yaml())["vault"])
+    stored["keySalt"] = base64.b64encode(bytes.fromhex(stored["keySalt"])).decode()
+    with pytest.raises(ValueError, match="hex"):
+        vault_mod.decrypt_stored_vault(stored, VAULT_PASSWORD)
 
 
 # ---------------------------------------------------------------- workspace (encrypted)
