@@ -30,6 +30,8 @@ This is the Tabby terminal, served as a web app. It also provides the config syn
 
 已知限制：`sftp_read` / `sftp_write` 是通过 SSH 执行 `cat`（没有列目录、改权限）；不支持跳板机（jumpHost）和需要交互的两步验证。
 
+**为什么内置的网页客户端固定在 1.0.189-nightly.2**：上游 Tabby 的新版 `tabby-ssh` 把 SSH 实现换成了 `russh`，那是一个 **Rust 原生模块，没有浏览器构建**。tabby-web 的网页端在浏览器里加载插件，所以比 1.0.189 新的 `tabby-ssh` 在网页端根本起不来（`tabby-web-container` 还会因为 russh 没有 mock 而抛错），而且 1.0.190+ 的 `tabby-web-container`/`tabby-core` 还有一组让网页端白屏的回归问题（`@angular/compiler` 注册顺序、`util` 没有 TextEncoder 等，见 commit `1f98de9`；`add_version.py` 当时试过补丁，又在 `af1b098` 回退）。这和 MCP server 代码无关：MCP 只依赖后端 `profiles.py` 能解析同步过来的配置，不依赖网页端客户端版本。升级内置客户端版本时，要确认目标版本的 `tabby-ssh` 在浏览器里还能跑，不是简单地填个新版本号（`Dockerfile` 的 `BUNDLED_TABBY` / workflow 的 `bundled_tabby` 输入项）。
+
 > ⚠️ 这是 fork 私有增强，不属于上游 Eugeny/tabby-web 的功能。
 
 # How it works
