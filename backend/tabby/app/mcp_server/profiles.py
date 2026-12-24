@@ -28,6 +28,8 @@ desktop OS keychain instead, so a plaintext synced config carries no usable
 credentials.
 """
 
+import base64
+import binascii
 import hashlib
 import logging
 import threading
@@ -155,6 +157,19 @@ def lookup_password(secrets: list, user, host, port):
     return None
 
 
+def _decode_file_secret(value: str) -> str:
+    """A vault 'file' secret holds the file's bytes as base64 (Tabby's
+    VaultFileProvider: addNewFile stores Buffer.toString('base64'),
+    retrieveFile reads Buffer.from(value, 'base64')). Older configs and
+    hand-written fixtures carry the PEM text as it is, so accept both."""
+    if "-----BEGIN" in value:
+        return value
+    try:
+        return base64.b64decode(value, validate=True).decode("utf-8")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return value
+
+
 def resolve_keys(secrets: list, refs) -> tuple:
     """Returns ([{key, passphrase, id}], [unresolved refs])."""
     keys, unresolved = [], []
@@ -172,7 +187,7 @@ def resolve_keys(secrets: list, refs) -> tuple:
         ps = find_secret(secrets, SECRET_KEY_PASSPHRASE, {"hash": secret_id})
         if ps is not None and ps.get("value"):
             passphrase = str(ps["value"])
-        keys.append({"key": str(s["value"]), "passphrase": passphrase, "id": secret_id})
+        keys.append({"key": _decode_file_secret(str(s["value"])), "passphrase": passphrase, "id": secret_id})
     return keys, unresolved
 
 

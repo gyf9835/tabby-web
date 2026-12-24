@@ -24,6 +24,8 @@ import django
 
 django.setup()
 
+import base64  # noqa: E402
+
 from django.contrib.auth import get_user_model  # noqa: E402
 
 from tabby.app.mcp_server.tests import ID_AUTO, ID_KEY, ID_PW, K1, K2, store, vault_yaml  # noqa: E402
@@ -52,8 +54,18 @@ conf["secrets"] = [
         "key": {"user": SSHD_USER, "host": SSHD, "port": SSHD_PORT},
         "value": SSHD_PASSWORD,
     },
-    {"type": "file", "key": {"id": K1, "description": "key1"}, "value": os.environ["SMOKE_KEY1"]},
-    {"type": "file", "key": {"id": K2, "description": "key2, passphrase-protected"}, "value": os.environ["SMOKE_KEY2"]},
+    # A vault 'file' secret holds the file base64-encoded, as Tabby's
+    # VaultFileProvider writes it (Buffer.toString('base64')).
+    {
+        "type": "file",
+        "key": {"id": K1, "description": "key1"},
+        "value": base64.b64encode(os.environ["SMOKE_KEY1"].encode()).decode(),
+    },
+    {
+        "type": "file",
+        "key": {"id": K2, "description": "key2, passphrase-protected"},
+        "value": base64.b64encode(os.environ["SMOKE_KEY2"].encode()).decode(),
+    },
     {"type": "ssh:key-passphrase", "key": {"hash": K2}, "value": os.environ.get("SMOKE_KEY2_PASSPHRASE", "smoke-key-pass")},
 ]
 

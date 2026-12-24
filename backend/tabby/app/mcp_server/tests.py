@@ -332,6 +332,20 @@ def test_keys_resolved_with_passphrase():
     assert keys[1]["passphrase"] == KEY2_PASSPHRASE
 
 
+def test_file_secret_value_is_base64_like_tabbys_vault():
+    """Tabby's VaultFileProvider stores a 'file' secret with Buffer.toString('base64')
+    and reads it back with Buffer.from(value, 'base64'). The key has to come out
+    as PEM text, or OpenSSH is handed a base64 blob and refuses it (libcrypto)."""
+    b64_secrets = [
+        dict(s, value=base64.b64encode(s["value"].encode()).decode()) if s["type"] == "file" else s
+        for s in SECRETS
+    ]
+    keys, unresolved = profiles_mod.resolve_keys(b64_secrets, ["vault://" + K1, K2])
+    assert unresolved == []
+    assert keys[0]["key"] == KEY1_PEM and keys[0]["passphrase"] is None
+    assert keys[1]["key"] == KEY2_PEM and keys[1]["passphrase"] == KEY2_PASSPHRASE
+
+
 def test_auth_modes():
     spec = profiles_mod.auth_spec({"auth": "password", "user": "gyf", "host": "192.0.2.10", "port": 22}, SECRETS)
     assert spec["methods"] == ["password"] and spec["password"] == PASSWORD_1 and spec["keys"] == []
